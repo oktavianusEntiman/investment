@@ -2,12 +2,15 @@ import os
 import json
 import time
 import socket
+import xml.etree.ElementTree as ET
+import urllib.parse
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 import urllib3.util.connection as urllib3_cn
 import pandas as pd
 import numpy as np
+import lightgbm as lgb
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 import gspread
@@ -38,7 +41,19 @@ DEFAULT_LIQUID_UNIVERSE = [
     "SMRA", "TLKM", "TOWR", "UNTR", "UNVR"
 ]
 
-# Paksa urllib3 memakai IPv4 (menghindari ConnectionResetError IPv6 di GitHub Actions)
+# Kamus kata kunci sentimen pasar modal Indonesia (Gratis & Unlimited)
+BULLISH_KEYWORDS = {
+    "laba naik", "melonjak", "dividen", "buyback", "akuisisi", "ekspansi",
+    "rekor", "tumbuh", "positif", "menguat", "rekomendasi beli", "target harga",
+    "prospek cerah", "kontrak baru", "surplus", "untung", "cuan", "borong"
+}
+BEARISH_KEYWORDS = {
+    "rugi", "anjlok", "merosot", "turun", "gagal bayar", "pailit", "pkpu",
+    "suspen", "suspensi", "uma", "unusual market activity", "jual bersih",
+    "net sell", "koreksi", "tertekan", "negatif", "denda", "sanksi", "utang"
+}
+
+# Paksa urllib3 memakai IPv4
 def allowed_gai_family():
     return socket.AF_INET
 
@@ -68,7 +83,6 @@ def get_state_worksheet():
 
 
 def read_sheet_state(ws) -> dict:
-    """Membaca seluruh pasangan Key-Value dari tab State."""
     if not ws:
         return {}
     try:
@@ -80,7 +94,6 @@ def read_sheet_state(ws) -> dict:
 
 
 def write_sheet_state(ws, key: str, value: str):
-    """Menyimpan atau memperbarui satu Key di tab State."""
     if not ws:
         return
     try:
@@ -125,7 +138,6 @@ def send_telegram_alert(message: str):
 
 
 def get_national_holiday_name(now_wib: datetime) -> str | None:
-    """Cek apakah tanggal hari ini merupakan hari libur nasional / cuti bersama Indonesia."""
     today_str = now_wib.strftime("%Y-%m-%d")
     try:
         url = f"https://api-harilibur.vercel.app/api?month={now_wib.month}&year={now_wib.year}"
@@ -142,9 +154,8 @@ def get_national_holiday_name(now_wib: datetime) -> str | None:
 
 
 def check_idx_market_status() -> tuple[bool, str]:
-    """Validasi apakah BEI sedang dalam jam operasional perdagangan reguler."""
     now = datetime.now(WIB)
-    weekday = now.weekday()  # 0 = Senin, ..., 5 = Sabtu, 6 = Minggu
+    weekday = now.weekday()
     current_time = now.time()
 
     if weekday >= 5:
@@ -161,12 +172,12 @@ def check_idx_market_status() -> tuple[bool, str]:
     if not (market_open <= current_time <= market_close):
         return False, f"Di Luar Jam Perdagangan ({now.strftime('%H:%M')} WIB)"
 
-    if weekday in [0, 1, 2, 3]:  # Senin - Kamis
+    if weekday in [0, 1, 2, 3]:
         break_start = datetime.strptime("12:01", "%H:%M").time()
         break_end = datetime.strptime("13:29", "%H:%M").time()
         if break_start <= current_time <= break_end:
             return False, f"Jeda Istirahat Sesi I ({now.strftime('%H:%M')} WIB)"
-    elif weekday == 4:  # Jumat
+    elif weekday == 4:
         break_start = datetime.strptime("11:31", "%H:%M").time()
         break_end = datetime.strptime("13:59", "%H:%M").time()
         if break_start <= current_time <= break_end:
@@ -193,7 +204,6 @@ def build_closed_market_message(reason: str) -> str:
 
 
 def get_dynamic_lq45_watchlist(ws, state: dict, force_refresh: bool = False) -> list:
-    """Mengambil watchlist LQ45 dari cache Google Sheets (refresh tiap 30 hari)."""
     now_ts = time.time()
     cached_tickers = state.get("lq45_watchlist")
     cached_ts = float(state.get("lq45_updated_ts", 0))
@@ -221,7 +231,36 @@ def get_dynamic_lq45_watchlist(ws, state: dict, force_refresh: bool = False) -> 
     return tickers
 
 
-def get_idx_data(ticker: str, days: int = 120) -> pd.DataFrame:
+# --- OPSI 2: KONTEKS IHSG (^JKSE) ---
+def get_ihsg_context() -> tuple[pd.DataFrame, str]:
+    """Mengambil data IHSG 2 tahun terakhir dari Yahoo Finance untuk fitur AI & status pasar."""
+    yf_url = "https://query1.finance.yahoo.com/v8/finance/chart/%5EJKSE"
+    try:
+        r = requests.get(yf_url, params={"range": "2y", "interval": "1d"}, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
+        if r.status_code == 200:
+            res = r.json()["chart"]["result"][0]
+            q = res["indicators"]["quote"][0]
+            df = pd.DataFrame({
+                "date": pd.to_datetime(res["timestamp"], unit="s").tz_localize("UTC").tz_convert(WIB).strftime("%Y-%m-%d"),
+                "ihsg_close": q["close"]
+            }).dropna().drop_duplicates(subset=["date"]).sort_values("date").reset_index(drop=True)
+
+            df["ihsg_ret_5d"] = df["ihsg_close"].pct_change(5)
+            df["ihsg_ema20"] = df["ihsg_close"].ewm(span=20).mean()
+            df["ihsg_above_ema20"] = (df["ihsg_close"] > df["ihsg_ema20"]).astype(int)
+
+            last_ihsg = df.iloc[-1]
+            regime = "🟢 BULLISH" if last_ihsg["ihsg_above_ema20"] == 1 else "🔴 BEARISH"
+            summary = f"{int(last_ihsg['ihsg_close']):,} ({regime}, 5D: {last_ihsg['ihsg_ret_5d']*100:+.2f}%)"
+            return df[["date", "ihsg_ret_5d", "ihsg_above_ema20"]], summary
+    except Exception as e:
+        print(f"[Warning] Gagal mengambil data IHSG ({e})")
+
+    return pd.DataFrame(), "Data IHSG Tidak Tersedia"
+
+
+def get_idx_data(ticker: str, days: int = 730) -> pd.DataFrame:
+    """Mengambil data historis 2 tahun (730 hari) agar cukup untuk melatih LightGBM."""
     now_wib = datetime.now(WIB)
     end_date = now_wib.strftime("%Y-%m-%d")
     start_date = (now_wib - timedelta(days=days)).strftime("%Y-%m-%d")
@@ -245,19 +284,19 @@ def get_idx_data(ticker: str, days: int = 120) -> pd.DataFrame:
 
     if not records:
         yf_url = f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}.JK"
-        r = requests.get(yf_url, params={"range": "6mo", "interval": "1d"}, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
+        r = requests.get(yf_url, params={"range": "2y", "interval": "1d"}, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
         if r.status_code == 200:
             res = r.json()["chart"]["result"][0]
             q = res["indicators"]["quote"][0]
             df = pd.DataFrame({
-                "date": pd.to_datetime(res["timestamp"], unit="s"),
+                "date": pd.to_datetime(res["timestamp"], unit="s").tz_localize("UTC").tz_convert(WIB).strftime("%Y-%m-%d"),
                 "open": q["open"],
                 "high": q["high"],
                 "low": q["low"],
                 "close": q["close"],
                 "volume": q["volume"]
             })
-            return df.dropna(subset=["close"]).sort_values("date").reset_index(drop=True)
+            return df.dropna(subset=["close"]).drop_duplicates(subset=["date"]).sort_values("date").reset_index(drop=True)
         return pd.DataFrame()
 
     df = pd.DataFrame(records)
@@ -277,10 +316,98 @@ def get_idx_data(ticker: str, days: int = 120) -> pd.DataFrame:
             df[col] = pd.to_numeric(df[col], errors="coerce")
 
     if "date" in df.columns:
-        df["date"] = pd.to_datetime(df["date"])
-        df = df.sort_values("date").reset_index(drop=True)
+        df["date"] = pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d")
+        df = df.drop_duplicates(subset=["date"]).sort_values("date").reset_index(drop=True)
 
     return df.dropna(subset=["close"]).reset_index(drop=True)
+
+
+# --- OPSI 1 & 2: LIGHTGBM SWING PROBABILITY + IHSG CONTEXT ---
+def predict_ai_swing_prob(df: pd.DataFrame, ihsg_df: pd.DataFrame) -> float:
+    """Melatih LightGBM pada data historis saham + IHSG untuk memprediksi peluang profit 5 hari ke depan."""
+    data = df.copy()
+    data["ret_1d"] = data["close"].pct_change(1)
+    data["ret_5d"] = data["close"].pct_change(5)
+    data["dist_ema20"] = (data["close"] - data["ema20"]) / (data["ema20"] + 1e-9)
+    data["dist_ema50"] = (data["close"] - data["ema50"]) / (data["ema50"] + 1e-9)
+    data["atr_pct"] = data["atr"] / (data["close"] + 1e-9)
+
+    high_20 = data["high"].rolling(20).max()
+    low_20 = data["low"].rolling(20).min()
+    data["pos_20d"] = (data["close"] - low_20) / ((high_20 - low_20) + 1e-9)
+
+    # Gabungkan konteks IHSG jika tersedia
+    features = ["ret_1d", "ret_5d", "dist_ema20", "dist_ema50", "rsi", "vol_ratio", "atr_pct", "pos_20d"]
+    if not ihsg_df.empty:
+        data = pd.merge(data, ihsg_df, on="date", how="left")
+        data["ihsg_ret_5d"] = data["ihsg_ret_5d"].ffill().fillna(0)
+        data["ihsg_above_ema20"] = data["ihsg_above_ema20"].ffill().fillna(1)
+        data["rel_strength_5d"] = data["ret_5d"] - data["ihsg_ret_5d"]
+        features.extend(["ihsg_ret_5d", "ihsg_above_ema20", "rel_strength_5d"])
+
+    # Target: Harga tertinggi dalam 5 hari ke depan mencapai minimal Close + 1.5 * ATR
+    future_max_5d = data["high"].shift(-1).rolling(5, min_periods=5).max().shift(-4)
+    target_price = data["close"] + (1.5 * data["atr"])
+    data["target"] = np.where(future_max_5d.isna(), np.nan, (future_max_5d >= target_price).astype(float))
+
+    train_df = data.dropna(subset=features + ["target"]).copy()
+    if len(train_df) < 100 or train_df["target"].nunique() < 2:
+        return 50.0  # Fallback netral jika data kurang
+
+    model = lgb.LGBMClassifier(
+        n_estimators=60,
+        learning_rate=0.05,
+        max_depth=3,
+        min_child_samples=20,
+        random_state=42,
+        verbose=-1
+    )
+    model.fit(train_df[features], train_df["target"])
+
+    latest_row = data.iloc[[-1]][features]
+    prob_win = model.predict_proba(latest_row)[0][1] * 100
+    return round(prob_win, 1)
+
+
+# --- OPSI 3: GOOGLE NEWS RSS + FINANCIAL SENTIMENT (100% GRATIS) ---
+def get_news_sentiment(ticker: str) -> tuple[str, str]:
+    """Mengambil 5 berita terbaru emiten dari Google News RSS Indonesia dan menghitung sentimen."""
+    query = urllib.parse.quote(f"{ticker} saham")
+    rss_url = f"https://news.google.com/rss/search?q={query}&hl=id&gl=ID&ceid=ID:id"
+    try:
+        resp = requests.get(rss_url, timeout=8)
+        if resp.status_code != 200:
+            return "⚪ Netral", ""
+
+        root = ET.fromstring(resp.content)
+        items = root.findall(".//item")[:5]
+        if not items:
+            return "⚪ Netral", ""
+
+        score = 0
+        top_headline = ""
+        for idx, item in enumerate(items):
+            title_el = item.find("title")
+            if title_el is None or not title_el.text:
+                continue
+            # Bersihkan nama media di belakang judul (misal " - CNBC Indonesia")
+            clean_title = title_el.text.rsplit(" - ", 1)[0].strip()
+            if idx == 0:
+                top_headline = clean_title[:65] + ("..." if len(clean_title) > 65 else "")
+
+            title_lower = clean_title.lower()
+            if any(kw in title_lower for kw in BULLISH_KEYWORDS):
+                score += 1
+            if any(kw in title_lower for kw in BEARISH_KEYWORDS):
+                score -= 1
+
+        if score > 0:
+            return f"🟢 Positif (+{score})", top_headline
+        elif score < 0:
+            return f"🔴 Negatif ({score})", top_headline
+        return "⚪ Netral", top_headline
+    except Exception:
+        return "⚪ Netral", ""
 
 
 def round_idx_tick(price: float) -> int:
@@ -291,13 +418,13 @@ def round_idx_tick(price: float) -> int:
     return int(round(price / 25) * 25)
 
 
-def scan_liquid_market(ws, state: dict, min_tx_value_idr: float = 15_000_000_000):
+def scan_liquid_market(ws, state: dict, ihsg_df: pd.DataFrame, min_tx_value_idr: float = 15_000_000_000):
     watchlist = get_dynamic_lq45_watchlist(ws, state)
     candidates = []
     for ticker in watchlist:
         try:
-            df = get_idx_data(ticker, days=120)
-            if len(df) < 55:
+            df = get_idx_data(ticker, days=730)
+            if len(df) < 120:
                 continue
 
             df["tx_value"] = df["close"] * df["volume"]
@@ -330,20 +457,26 @@ def scan_liquid_market(ws, state: dict, min_tx_value_idr: float = 15_000_000_000
             is_breakout = (last["close"] >= prev_res * 0.99) and (last["vol_ratio"] >= 1.5) and (last["rsi"] <= 72)
 
             if (is_uptrend and is_pullback) or is_breakout:
+                # Jalankan AI LightGBM (Opsi 1 & 2) hanya pada saham yang lolos filter teknikal
+                ai_prob = predict_ai_swing_prob(df, ihsg_df)
+
                 setup_type = "BREAKOUT + VOL" if is_breakout else "PULLBACK UPTREND"
                 entry_low = round_idx_tick(last["close"] * 0.992)
                 entry_high = round_idx_tick(last["close"])
                 cut_loss = round_idx_tick(last["close"] - (1.5 * last["atr"]))
                 tp1 = round_idx_tick(last["close"] + (2.0 * last["atr"]))
                 tp2 = round_idx_tick(last["close"] + (3.5 * last["atr"]))
-                score = round((last["vol_ratio"] * 40) + (last["rsi"] * 0.5), 1)
+
+                # Gabungkan skor teknikal + bobot probabilitas AI untuk perangkingan
+                tech_score = (last["vol_ratio"] * 30) + (last["rsi"] * 0.4)
+                final_score = round((tech_score * 0.4) + (ai_prob * 0.6), 1)
 
                 candidates.append({
-                    "Score": score,
+                    "FinalScore": final_score,
+                    "AI_Prob": ai_prob,
                     "Ticker": ticker,
                     "Setup": setup_type,
                     "Last Price": int(last["close"]),
-                    "Avg Val (Miliar)": round(avg_tx_20d / 1e9, 1),
                     "Vol Ratio": f"{last['vol_ratio']:.2f}x",
                     "RSI": round(last["rsi"], 1),
                     "Entry Area": f"Rp{entry_low:,} - Rp{entry_high:,}",
@@ -356,7 +489,16 @@ def scan_liquid_market(ws, state: dict, min_tx_value_idr: float = 15_000_000_000
         except Exception as e:
             print(f"[Skip {ticker}] {e}")
 
-    return sorted(candidates, key=lambda x: x["Score"], reverse=True)
+    # Urutkan berdasarkan kombinasi skor teknikal & probabilitas AI tertinggi
+    top_candidates = sorted(candidates, key=lambda x: x["FinalScore"], reverse=True)
+
+    # Opsi 3: Ambil sentimen berita HANYA untuk Top 5 kandidat agar hemat kuota & cepat
+    for item in top_candidates[:5]:
+        sentiment_label, headline = get_news_sentiment(item["Ticker"])
+        item["Sentiment"] = sentiment_label
+        item["Headline"] = headline
+
+    return top_candidates
 
 
 if __name__ == "__main__":
@@ -381,28 +523,44 @@ if __name__ == "__main__":
             send_telegram_alert(msg)
             raise SystemExit(0)
 
-    # Jalankan pemindaian
-    hasil_scan = scan_liquid_market(ws, state, min_tx_value_idr=15_000_000_000)
+    # Ambil konteks IHSG sekali di awal
+    ihsg_df, ihsg_summary = get_ihsg_context()
 
-    # Catat ke Google Sheets jika ini 1x eksekusi di luar jam bursa
+    # Jalankan pemindaian Hybrid AI
+    hasil_scan = scan_liquid_market(ws, state, ihsg_df, min_tx_value_idr=15_000_000_000)
+
     if is_after_hours_trial:
         write_sheet_state(ws, "last_closed_run_date", today_str)
 
-    header_status = "📊 *IDX Screener Top Picks"
+    header_status = "📊 *IDX Hybrid AI Screener"
     if is_after_hours_trial:
-        header_status = f"🌙 *IDX Post-Market Screener* ({reason})\n📊 *Top Picks"
+        header_status = f"🌙 *IDX Post-Market Hybrid AI* ({reason})\n📊 *Top Picks"
 
     if not hasil_scan:
-        msg = f"{header_status} (LQ45)*\nBelum ada saham likuid yang masuk kriteria entry ideal saat ini."
+        msg = (
+            f"{header_status} (LQ45)*\n"
+            f"📈 *IHSG:* {ihsg_summary}\n\n"
+            f"Belum ada saham likuid yang masuk kriteria entry ideal saat ini."
+        )
     else:
-        lines = [f"{header_status} ({len(hasil_scan)} Kandidat)*\n"]
+        lines = [
+            f"{header_status} ({len(hasil_scan)} Kandidat)*\n"
+            f"📈 *IHSG:* {ihsg_summary}\n"
+        ]
         for item in hasil_scan[:5]:
+            ai_badge = "🔥" if item["AI_Prob"] >= 65 else ("✅" if item["AI_Prob"] >= 55 else "⚠️")
+            news_line = f"• Berita: {item['Sentiment']}"
+            if item.get("Headline"):
+                news_line += f" — _{item['Headline']}_"
+
             lines.append(
-                f"*{item['Ticker']}* ({item['Setup']}) | Skor: {item['Score']}\n"
+                f"*{item['Ticker']}* ({item['Setup']})\n"
+                f"• AI Win Prob: {ai_badge} *{item['AI_Prob']}%* | Skor: {item['FinalScore']}\n"
                 f"• Harga: Rp{item['Last Price']:,} (RSI {item['RSI']} | Vol {item['Vol Ratio']})\n"
                 f"• Entry: `{item['Entry Area']}`\n"
                 f"• CL: `{item['Cut Loss']}`\n"
                 f"• TP1: `{item['TP 1 (50%)']}` | TP2: `{item['TP 2 (50%)']}`\n"
+                f"{news_line}\n"
             )
         msg = "\n".join(lines)
 
