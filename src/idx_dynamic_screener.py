@@ -10,19 +10,23 @@ import pandas as pd
 import numpy as np
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
+import gspread
+from google.oauth2.service_account import Credentials
 
 # Ambil seluruh kredensial dari GitHub Secrets
 API_CO_ID_KEY = os.getenv("API_CO_ID_KEY")
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
+GCP_SA_KEY = os.getenv("GCP_SA_KEY")
+GSHEET_ID = os.getenv("GSHEET_ID")
 
 BASE_URL = "https://use.api.co.id/stock/idx"
+HISTORICAL_ENDPOINT = "https://use.api.co.id/stock/idx/prices"
 HEADERS = {
     "x-api-co-id": API_CO_ID_KEY,
     "Accept": "application/json"
 }
 
-CACHE_FILE = "lq45_watchlist_cache.json"
 WIB = ZoneInfo("Asia/Jakarta")
 
 DEFAULT_LIQUID_UNIVERSE = [
@@ -39,6 +43,55 @@ def allowed_gai_family():
     return socket.AF_INET
 
 urllib3_cn.allowed_gai_family = allowed_gai_family
+
+
+# --- INTEGRASI GOOGLE SHEETS UNTUK STATE & CACHE ---
+def get_state_worksheet():
+    """Membuka atau membuat tab 'State' di Google Sheets."""
+    if not GCP_SA_KEY or not GSHEET_ID:
+        return None
+    try:
+        creds_dict = json.loads(GCP_SA_KEY)
+        scopes = ["https://www.googleapis.com/auth/spreadsheets"]
+        creds = Credentials.from_service_account_info(creds_dict, scopes=scopes)
+        client = gspread.authorize(creds)
+        sheet = client.open_by_key(GSHEET_ID)
+        try:
+            ws = sheet.worksheet("State")
+        except gspread.WorksheetNotFound:
+            ws = sheet.add_worksheet(title="State", rows=20, cols=3)
+            ws.update("A1:C1", [["Key", "Value", "Updated_At"]])
+        return ws
+    except Exception as e:
+        print(f"[Warning] Gagal terhubung ke Google Sheets ({e})")
+        return None
+
+
+def read_sheet_state(ws) -> dict:
+    """Membaca seluruh pasangan Key-Value dari tab State."""
+    if not ws:
+        return {}
+    try:
+        records = ws.get_all_records()
+        return {str(row["Key"]): str(row["Value"]) for row in records if row.get("Key")}
+    except Exception as e:
+        print(f"[Warning] Gagal membaca state dari Sheet ({e})")
+        return {}
+
+
+def write_sheet_state(ws, key: str, value: str):
+    """Menyimpan atau memperbarui satu Key di tab State."""
+    if not ws:
+        return
+    try:
+        now_str = datetime.now(WIB).strftime("%Y-%m-%d %H:%M:%S WIB")
+        cell = ws.find(key, in_column=1)
+        if cell:
+            ws.update(f"B{cell.row}:C{cell.row}", [[value, now_str]])
+        else:
+            ws.append_row([key, value, now_str])
+    except Exception as e:
+        print(f"[Warning] Gagal menulis '{key}' ke Sheet ({e})")
 
 
 def send_telegram_alert(message: str):
@@ -80,7 +133,6 @@ def get_national_holiday_name(now_wib: datetime) -> str | None:
         if resp.status_code == 200:
             holidays = resp.json()
             for h in holidays:
-                # Normalisasi format tanggal API (terkadang YYYY-M-D tanpa leading zero)
                 h_date = datetime.strptime(h["holiday_date"], "%Y-%m-%d").strftime("%Y-%m-%d")
                 if h_date == today_str and h.get("is_national_holiday", True):
                     return h.get("holiday_name", "Hari Libur Nasional")
@@ -90,34 +142,25 @@ def get_national_holiday_name(now_wib: datetime) -> str | None:
 
 
 def check_idx_market_status() -> tuple[bool, str]:
-    """
-    Validasi apakah BEI sedang dalam jam operasional perdagangan reguler.
-    Mengembalikan (is_open: bool, status_reason: str).
-    """
+    """Validasi apakah BEI sedang dalam jam operasional perdagangan reguler."""
     now = datetime.now(WIB)
     weekday = now.weekday()  # 0 = Senin, ..., 5 = Sabtu, 6 = Minggu
     current_time = now.time()
 
-    # 1. Cek Akhir Pekan
     if weekday >= 5:
         hari = "Sabtu" if weekday == 5 else "Minggu"
         return False, f"Akhir Pekan ({hari}, {now.strftime('%d %b %Y')})"
 
-    # 2. Cek Hari Libur Nasional / Cuti Bersama
     holiday_name = get_national_holiday_name(now)
     if holiday_name:
         return False, f"Hari Libur Nasional / Bursa ({holiday_name})"
 
-    # 3. Cek Jam Operasional Perdagangan Reguler BEI (WIB)
-    # Senin - Kamis: Sesi I (09:00 - 12:00), Sesi II (13:30 - 15:49), Pre-Closing/Post (s.d 16:15)
-    # Jumat: Sesi I (09:00 - 11:30), Sesi II (14:00 - 15:49), Pre-Closing/Post (s.d 16:15)
     market_open = datetime.strptime("09:00", "%H:%M").time()
     market_close = datetime.strptime("16:15", "%H:%M").time()
 
     if not (market_open <= current_time <= market_close):
         return False, f"Di Luar Jam Perdagangan ({now.strftime('%H:%M')} WIB)"
 
-    # Opsional: Cek jam istirahat siang bursa agar tidak hit API saat sesi jeda
     if weekday in [0, 1, 2, 3]:  # Senin - Kamis
         break_start = datetime.strptime("12:01", "%H:%M").time()
         break_end = datetime.strptime("13:29", "%H:%M").time()
@@ -149,12 +192,17 @@ def build_closed_market_message(reason: str) -> str:
     )
 
 
-def get_dynamic_lq45_watchlist(force_refresh: bool = False) -> list:
-    if not force_refresh and os.path.exists(CACHE_FILE):
-        file_age_days = (time.time() - os.path.getmtime(CACHE_FILE)) / 86400
-        if file_age_days < 30:
-            with open(CACHE_FILE, "r") as f:
-                return json.load(f)
+def get_dynamic_lq45_watchlist(ws, state: dict, force_refresh: bool = False) -> list:
+    """Mengambil watchlist LQ45 dari cache Google Sheets (refresh tiap 30 hari)."""
+    now_ts = time.time()
+    cached_tickers = state.get("lq45_watchlist")
+    cached_ts = float(state.get("lq45_updated_ts", 0))
+
+    if not force_refresh and cached_tickers and (now_ts - cached_ts) < (30 * 86400):
+        try:
+            return json.loads(cached_tickers)
+        except Exception:
+            pass
 
     tickers = []
     try:
@@ -168,12 +216,9 @@ def get_dynamic_lq45_watchlist(force_refresh: bool = False) -> list:
     if not tickers:
         tickers = DEFAULT_LIQUID_UNIVERSE
 
-    with open(CACHE_FILE, "w") as f:
-        json.dump(tickers, f, indent=2)
+    write_sheet_state(ws, "lq45_watchlist", json.dumps(tickers))
+    write_sheet_state(ws, "lq45_updated_ts", str(int(now_ts)))
     return tickers
-
-
-HISTORICAL_ENDPOINT = "https://use.api.co.id/stock/idx/prices"
 
 
 def get_idx_data(ticker: str, days: int = 120) -> pd.DataFrame:
@@ -182,7 +227,6 @@ def get_idx_data(ticker: str, days: int = 120) -> pd.DataFrame:
     start_date = (now_wib - timedelta(days=days)).strftime("%Y-%m-%d")
 
     records = []
-    # 1. Coba tarik dari API.co.id
     if API_CO_ID_KEY:
         try:
             resp = requests.get(
@@ -199,7 +243,6 @@ def get_idx_data(ticker: str, days: int = 120) -> pd.DataFrame:
         except Exception:
             pass
 
-    # 2. Fallback otomatis jika endpoint API.co.id belum sesuai / limit habis
     if not records:
         yf_url = f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}.JK"
         r = requests.get(yf_url, params={"range": "6mo", "interval": "1d"}, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
@@ -248,8 +291,8 @@ def round_idx_tick(price: float) -> int:
     return int(round(price / 25) * 25)
 
 
-def scan_liquid_market(min_tx_value_idr: float = 15_000_000_000):
-    watchlist = get_dynamic_lq45_watchlist()
+def scan_liquid_market(ws, state: dict, min_tx_value_idr: float = 15_000_000_000):
+    watchlist = get_dynamic_lq45_watchlist(ws, state)
     candidates = []
     for ticker in watchlist:
         try:
@@ -317,21 +360,42 @@ def scan_liquid_market(min_tx_value_idr: float = 15_000_000_000):
 
 
 if __name__ == "__main__":
-    # 1. Validasi jadwal & hari libur sebelum menyentuh kuota API bursa
-    is_open, reason = check_idx_market_status()
-    if not is_open:
-        msg = build_closed_market_message(reason)
-        print(msg)
-        send_telegram_alert(msg)
-        raise SystemExit(0)
+    ws = get_state_worksheet()
+    state = read_sheet_state(ws)
+    today_str = datetime.now(WIB).strftime("%Y-%m-%d")
 
-    # 2. Jalankan pemindaian jika bursa aktif
-    hasil_scan = scan_liquid_market(min_tx_value_idr=15_000_000_000)
+    is_open, reason = check_idx_market_status()
+    is_after_hours_trial = False
+
+    if not is_open:
+        last_closed_run = state.get("last_closed_run_date", "")
+        if last_closed_run != today_str:
+            is_after_hours_trial = True
+            print(f"[Info] Bursa tutup ({reason}), menjalankan 1x jatah pengecekan hari ini...")
+        else:
+            msg = (
+                f"{build_closed_market_message(reason)}\n\n"
+                f"ℹ️ _Jatah 1x scan di luar jam bursa untuk hari ini ({today_str}) sudah terpakai._"
+            )
+            print(msg)
+            send_telegram_alert(msg)
+            raise SystemExit(0)
+
+    # Jalankan pemindaian
+    hasil_scan = scan_liquid_market(ws, state, min_tx_value_idr=15_000_000_000)
+
+    # Catat ke Google Sheets jika ini 1x eksekusi di luar jam bursa
+    if is_after_hours_trial:
+        write_sheet_state(ws, "last_closed_run_date", today_str)
+
+    header_status = "📊 *IDX Screener Top Picks"
+    if is_after_hours_trial:
+        header_status = f"🌙 *IDX Post-Market Screener* ({reason})\n📊 *Top Picks"
 
     if not hasil_scan:
-        msg = "📊 *IDX Screener (LQ45)*\nBelum ada saham likuid yang masuk kriteria entry ideal saat ini."
+        msg = f"{header_status} (LQ45)*\nBelum ada saham likuid yang masuk kriteria entry ideal saat ini."
     else:
-        lines = [f"📊 *IDX Screener Top Picks ({len(hasil_scan)} Kandidat)*\n"]
+        lines = [f"{header_status} ({len(hasil_scan)} Kandidat)*\n"]
         for item in hasil_scan[:5]:
             lines.append(
                 f"*{item['Ticker']}* ({item['Setup']}) | Skor: {item['Score']}\n"

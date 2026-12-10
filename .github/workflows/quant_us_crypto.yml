@@ -1,14 +1,12 @@
-name: AI Quant & IDX Screener
+name: AI Quant - Crypto & US Stocks
 
 on:
   workflow_dispatch:
   schedule:
-    - cron: '5 * * * *'
-    - cron: '35 2 * * 1-5'
-    - cron: '40 8 * * 1-5'
+    - cron: '5 * * * *'   # Berjalan setiap jam pada menit ke-05
 
 jobs:
-  run-screener:
+  run-quant:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -28,11 +26,3 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python src/quant_us_crypto.py
-
-      - name: Run IDX Screener
-        if: github.event.schedule == '35 2 * * 1-5' || github.event.schedule == '40 8 * * 1-5' || github.event_name == 'workflow_dispatch'
-        env:
-          API_CO_ID_KEY: ${{ secrets.API_CO_ID_KEY }}
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: python src/idx_dynamic_screener.py

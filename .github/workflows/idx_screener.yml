@@ -1,0 +1,32 @@
+name: IDX Dynamic Screener
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '35 2 * * 1-5'    # 09:35 WIB (Pantauan awal Sesi I)
+    - cron: '40 8 * * 1-5'    # 15:40 WIB (Jelang penutupan Sesi II)
+    - cron: '30 9 * * 1-5'    # 16:30 WIB (Post-Market / data harian matang)
+
+jobs:
+  run-idx-screener:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run IDX Screener
+        env:
+          API_CO_ID_KEY: ${{ secrets.API_CO_ID_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
+          GSHEET_ID: ${{ secrets.GSHEET_ID }}
+        run: python idx_dynamic_screener.py
