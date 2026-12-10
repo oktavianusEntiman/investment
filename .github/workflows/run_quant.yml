@@ -1,0 +1,42 @@
+name: AI Quant & IDX Screener
+
+on:
+  # Memungkinkan dijalankan manual kapan saja lewat tombol di iPhone
+  workflow_dispatch:
+  # Jadwal otomatis (dalam waktu UTC; WIB = UTC + 7)
+  schedule:
+    # Jalan setiap jam untuk Crypto & Saham AS
+    - cron: '5 * * * *'
+    # Jalan Senin-Jumat jam 09:35 WIB (02:35 UTC) & 15:40 WIB (08:40 UTC) untuk IDX
+    - cron: '35 2 * * 1-5'
+    - cron: '40 8 * * 1-5'
+
+jobs:
+  run-screener:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run Crypto & US Quant
+        env:
+          TWELVE_DATA_API_KEY: ${{ secrets.TWELVE_DATA_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python quant_us_crypto.py
+
+      - name: Run IDX Screener (Hanya pada jam bursa)
+        if: github.event.schedule == '35 2 * * 1-5' || github.event.schedule == '40 8 * * 1-5' || github.event_name == 'workflow_dispatch'
+        env:
+          API_CO_ID_KEY: ${{ secrets.API_CO_ID_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python idx_dynamic_screener.py
