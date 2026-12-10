@@ -9,14 +9,12 @@ import urllib3.util.connection as urllib3_cn
 import pandas as pd
 import numpy as np
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 # Ambil seluruh kredensial dari GitHub Secrets
 API_CO_ID_KEY = os.getenv("API_CO_ID_KEY")
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
-# API_CO_ID_KEY = "gTua2TuplZzIPsKc6GqJeGPEXxe134iMNK2gLiDB9pk7aXEKPt"
-# TELEGRAM_BOT_TOKEN = "9142163305:AAGl_bNgEG2S86HMO3Riktzbsp4m0iRyq2k"
-# TELEGRAM_CHAT_ID = "987492264"
 
 BASE_URL = "https://use.api.co.id/stock/idx"
 HEADERS = {
@@ -25,6 +23,7 @@ HEADERS = {
 }
 
 CACHE_FILE = "lq45_watchlist_cache.json"
+WIB = ZoneInfo("Asia/Jakarta")
 
 DEFAULT_LIQUID_UNIVERSE = [
     "ACES", "ADMR", "ADRO", "AKRA", "AMMN", "AMRT", "ANTM", "ARTO", "ASII",
@@ -40,6 +39,7 @@ def allowed_gai_family():
     return socket.AF_INET
 
 urllib3_cn.allowed_gai_family = allowed_gai_family
+
 
 def send_telegram_alert(message: str):
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
@@ -70,6 +70,85 @@ def send_telegram_alert(message: str):
             print(f"Percobaan {attempt + 1} gagal ({e}), mencoba ulang...")
             time.sleep(2)
 
+
+def get_national_holiday_name(now_wib: datetime) -> str | None:
+    """Cek apakah tanggal hari ini merupakan hari libur nasional / cuti bersama Indonesia."""
+    today_str = now_wib.strftime("%Y-%m-%d")
+    try:
+        url = f"https://api-harilibur.vercel.app/api?month={now_wib.month}&year={now_wib.year}"
+        resp = requests.get(url, timeout=8)
+        if resp.status_code == 200:
+            holidays = resp.json()
+            for h in holidays:
+                # Normalisasi format tanggal API (terkadang YYYY-M-D tanpa leading zero)
+                h_date = datetime.strptime(h["holiday_date"], "%Y-%m-%d").strftime("%Y-%m-%d")
+                if h_date == today_str and h.get("is_national_holiday", True):
+                    return h.get("holiday_name", "Hari Libur Nasional")
+    except Exception as e:
+        print(f"[Info] Gagal cek API hari libur ({e}), lanjut pengecekan hari & jam.")
+    return None
+
+
+def check_idx_market_status() -> tuple[bool, str]:
+    """
+    Validasi apakah BEI sedang dalam jam operasional perdagangan reguler.
+    Mengembalikan (is_open: bool, status_reason: str).
+    """
+    now = datetime.now(WIB)
+    weekday = now.weekday()  # 0 = Senin, ..., 5 = Sabtu, 6 = Minggu
+    current_time = now.time()
+
+    # 1. Cek Akhir Pekan
+    if weekday >= 5:
+        hari = "Sabtu" if weekday == 5 else "Minggu"
+        return False, f"Akhir Pekan ({hari}, {now.strftime('%d %b %Y')})"
+
+    # 2. Cek Hari Libur Nasional / Cuti Bersama
+    holiday_name = get_national_holiday_name(now)
+    if holiday_name:
+        return False, f"Hari Libur Nasional / Bursa ({holiday_name})"
+
+    # 3. Cek Jam Operasional Perdagangan Reguler BEI (WIB)
+    # Senin - Kamis: Sesi I (09:00 - 12:00), Sesi II (13:30 - 15:49), Pre-Closing/Post (s.d 16:15)
+    # Jumat: Sesi I (09:00 - 11:30), Sesi II (14:00 - 15:49), Pre-Closing/Post (s.d 16:15)
+    market_open = datetime.strptime("09:00", "%H:%M").time()
+    market_close = datetime.strptime("16:15", "%H:%M").time()
+
+    if not (market_open <= current_time <= market_close):
+        return False, f"Di Luar Jam Perdagangan ({now.strftime('%H:%M')} WIB)"
+
+    # Opsional: Cek jam istirahat siang bursa agar tidak hit API saat sesi jeda
+    if weekday in [0, 1, 2, 3]:  # Senin - Kamis
+        break_start = datetime.strptime("12:01", "%H:%M").time()
+        break_end = datetime.strptime("13:29", "%H:%M").time()
+        if break_start <= current_time <= break_end:
+            return False, f"Jeda Istirahat Sesi I ({now.strftime('%H:%M')} WIB)"
+    elif weekday == 4:  # Jumat
+        break_start = datetime.strptime("11:31", "%H:%M").time()
+        break_end = datetime.strptime("13:59", "%H:%M").time()
+        if break_start <= current_time <= break_end:
+            return False, f"Jeda Istirahat Salat Jumat ({now.strftime('%H:%M')} WIB)"
+
+    return True, "Bursa Buka"
+
+
+def build_closed_market_message(reason: str) -> str:
+    now_str = datetime.now(WIB).strftime("%d %b %Y, %H:%M WIB")
+    return (
+        f"⏸️ *IDX Screener Dijeda (Hemat Kuota API)*\n"
+        f"• *Status:* {reason}\n"
+        f"• *Waktu Cek:* {now_str}\n\n"
+        f"🕒 *Jam Operasional Bursa Efek Indonesia (BEI):*\n"
+        f"• *Senin – Kamis:*\n"
+        f"  - Sesi I: `09:00 – 12:00 WIB`\n"
+        f"  - Sesi II: `13:30 – 15:49 WIB` (Post-Closing s.d. `16:15 WIB`)\n"
+        f"• *Jumat:*\n"
+        f"  - Sesi I: `09:00 – 11:30 WIB`\n"
+        f"  - Sesi II: `14:00 – 15:49 WIB` (Post-Closing s.d. `16:15 WIB`)\n"
+        f"• *Sabtu, Minggu & Hari Libur Nasional:* Tutup"
+    )
+
+
 def get_dynamic_lq45_watchlist(force_refresh: bool = False) -> list:
     if not force_refresh and os.path.exists(CACHE_FILE):
         file_age_days = (time.time() - os.path.getmtime(CACHE_FILE)) / 86400
@@ -93,12 +172,15 @@ def get_dynamic_lq45_watchlist(force_refresh: bool = False) -> list:
         json.dump(tickers, f, indent=2)
     return tickers
 
-HISTORICAL_ENDPOINT = "https://use.api.co.id/stock/idx/prices"  # Sesuaikan dengan hasil tes Langkah 1
+
+HISTORICAL_ENDPOINT = "https://use.api.co.id/stock/idx/prices"
+
 
 def get_idx_data(ticker: str, days: int = 120) -> pd.DataFrame:
-    end_date = datetime.now().strftime("%Y-%m-%d")
-    start_date = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
-    
+    now_wib = datetime.now(WIB)
+    end_date = now_wib.strftime("%Y-%m-%d")
+    start_date = (now_wib - timedelta(days=days)).strftime("%Y-%m-%d")
+
     records = []
     # 1. Coba tarik dari API.co.id
     if API_CO_ID_KEY:
@@ -157,12 +239,14 @@ def get_idx_data(ticker: str, days: int = 120) -> pd.DataFrame:
 
     return df.dropna(subset=["close"]).reset_index(drop=True)
 
+
 def round_idx_tick(price: float) -> int:
     if price < 200: return int(round(price))
     elif price < 500: return int(round(price / 2) * 2)
     elif price < 2000: return int(round(price / 5) * 5)
     elif price < 5000: return int(round(price / 10) * 10)
     return int(round(price / 25) * 25)
+
 
 def scan_liquid_market(min_tx_value_idr: float = 15_000_000_000):
     watchlist = get_dynamic_lq45_watchlist()
@@ -180,12 +264,12 @@ def scan_liquid_market(min_tx_value_idr: float = 15_000_000_000):
 
             df["ema20"] = df["close"].ewm(span=20).mean()
             df["ema50"] = df["close"].ewm(span=50).mean()
-            
+
             delta = df["close"].diff()
             gain = delta.clip(lower=0).rolling(14).mean()
             loss = (-delta.clip(upper=0)).rolling(14).mean()
             df["rsi"] = 100 - (100 / (1 + (gain / (loss + 1e-9))))
-            
+
             tr = pd.concat([
                 df["high"] - df["low"],
                 (df["high"] - df["close"].shift()).abs(),
@@ -231,14 +315,24 @@ def scan_liquid_market(min_tx_value_idr: float = 15_000_000_000):
 
     return sorted(candidates, key=lambda x: x["Score"], reverse=True)
 
+
 if __name__ == "__main__":
+    # 1. Validasi jadwal & hari libur sebelum menyentuh kuota API bursa
+    is_open, reason = check_idx_market_status()
+    if not is_open:
+        msg = build_closed_market_message(reason)
+        print(msg)
+        send_telegram_alert(msg)
+        raise SystemExit(0)
+
+    # 2. Jalankan pemindaian jika bursa aktif
     hasil_scan = scan_liquid_market(min_tx_value_idr=15_000_000_000)
-    
+
     if not hasil_scan:
         msg = "📊 *IDX Screener (LQ45)*\nBelum ada saham likuid yang masuk kriteria entry ideal saat ini."
     else:
         lines = [f"📊 *IDX Screener Top Picks ({len(hasil_scan)} Kandidat)*\n"]
-        for item in hasil_scan[:5]:  # Kirim 5 terbaik agar rapi di layar iPhone
+        for item in hasil_scan[:5]:
             lines.append(
                 f"*{item['Ticker']}* ({item['Setup']}) | Skor: {item['Score']}\n"
                 f"• Harga: Rp{item['Last Price']:,} (RSI {item['RSI']} | Vol {item['Vol Ratio']})\n"
@@ -247,6 +341,6 @@ if __name__ == "__main__":
                 f"• TP1: `{item['TP 1 (50%)']}` | TP2: `{item['TP 2 (50%)']}`\n"
             )
         msg = "\n".join(lines)
-        
+
     print(msg)
     send_telegram_alert(msg)
