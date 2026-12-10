@@ -26,6 +26,7 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 GCP_SA_KEY = os.getenv("GCP_SA_KEY")
 GSHEET_ID = os.getenv("GSHEET_ID")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 
 BASE_URL = "https://use.api.co.id/stock/idx"
 HISTORICAL_ENDPOINT = "https://use.api.co.id/stock/idx/prices"
@@ -34,117 +35,100 @@ HEADERS = {"x-api-co-id": API_CO_ID_KEY, "Accept": "application/json"}
 WIB = ZoneInfo("Asia/Jakarta")
 
 DEFAULT_LIQUID_UNIVERSE = [
-    "ACES",
-    "ADMR",
-    "ADRO",
-    "AKRA",
-    "AMMN",
-    "AMRT",
-    "ANTM",
-    "ARTO",
-    "ASII",
-    "BBCA",
-    "BBNI",
-    "BBRI",
-    "BBTN",
-    "BMRI",
-    "BRIS",
-    "BRPT",
-    "BUKA",
-    "CPIN",
-    "CTRA",
-    "ESSA",
-    "EXCL",
-    "GGRM",
-    "GOTO",
-    "HRUM",
-    "ICBP",
-    "INCO",
-    "INDF",
-    "INKP",
-    "INTP",
-    "ISAT",
-    "ITMG",
-    "JPFA",
-    "JSMR",
-    "KLBF",
-    "MAPI",
-    "MBMA",
-    "MDKA",
-    "MEDC",
-    "MIKA",
-    "MTEL",
-    "PGAS",
-    "PGEO",
-    "PTBA",
-    "SIDO",
-    "SMGR",
-    "SMRA",
-    "TLKM",
-    "TOWR",
-    "UNTR",
-    "UNVR",
+    "ACES", "ADMR", "ADRO", "AKRA", "AMMN", "AMRT", "ANTM", "ARTO", "ASII",
+    "BBCA", "BBNI", "BBRI", "BBTN", "BMRI", "BRIS", "BRPT", "BUKA", "CPIN",
+    "CTRA", "ESSA", "EXCL", "GGRM", "GOTO", "HRUM", "ICBP", "INCO", "INDF",
+    "INKP", "INTP", "ISAT", "ITMG", "JPFA", "JSMR", "KLBF", "MAPI", "MBMA",
+    "MDKA", "MEDC", "MIKA", "MTEL", "PGAS", "PGEO", "PTBA", "SIDO", "SMGR",
+    "SMRA", "TLKM", "TOWR", "UNTR", "UNVR",
 ]
 
-# Kamus kata kunci sentimen pasar modal Indonesia (Gratis & Unlimited)
+# Fallback keywords jika GEMINI_API_KEY tidak diisi
 BULLISH_KEYWORDS = {
-    "laba naik",
-    "melonjak",
-    "dividen",
-    "buyback",
-    "akuisisi",
-    "ekspansi",
-    "rekor",
-    "tumbuh",
-    "positif",
-    "menguat",
-    "rekomendasi beli",
-    "target harga",
-    "prospek cerah",
-    "kontrak baru",
-    "surplus",
-    "untung",
-    "cuan",
-    "borong",
-    "akumulasi",
-    "net buy",
-    "beli bersih",
-    "serok",
-    "katalis positif",
+    "laba naik", "melonjak", "dividen", "buyback", "akuisisi", "ekspansi",
+    "rekor", "tumbuh", "positif", "menguat", "rekomendasi beli", "target harga",
+    "prospek cerah", "kontrak baru", "surplus", "untung", "cuan", "borong",
+    "akumulasi", "net buy", "beli bersih", "serok", "katalis positif",
 }
 
 BEARISH_KEYWORDS = {
-    "rugi",
-    "anjlok",
-    "merosot",
-    "turun",
-    "gagal bayar",
-    "pailit",
-    "pkpu",
-    "suspen",
-    "suspensi",
-    "uma",
-    "unusual market activity",
-    "jual bersih",
-    "net sell",
-    "ramai-ramai jual",
-    "aksi jual",
-    "tekanan jual",
-    "jual",
-    "lepas",
-    "obral",
-    "buang",
-    "koreksi",
-    "tertekan",
-    "negatif",
-    "denda",
-    "sanksi",
-    "utang",
-    "melemah",
+    "rugi", "anjlok", "merosot", "turun", "gagal bayar", "pailit", "pkpu",
+    "suspen", "suspensi", "uma", "unusual market activity", "jual bersih",
+    "net sell", "ramai-ramai jual", "aksi jual", "tekanan jual", "jual",
+    "lepas", "obral", "buang", "koreksi", "tertekan", "negatif", "denda",
+    "sanksi", "utang", "melemah",
 }
 
+NEWS_ANALYST_SYSTEM_PROMPT = """ROLE: PROFESSIONAL INDONESIAN EQUITY NEWS SENTIMENT ANALYST
+Analisis berita saham menggunakan pendekatan financial news sentiment analysis, market context analysis, dan foreign fund flow interpretation.
 
-# Paksa urllib3 memakai IPv4 agar stabil di runner GitHub Actions
+OBJECTIVES
+Jangan hanya menentukan sentimen berdasarkan kata-kata positif atau negatif dalam judul berita.
+Evaluasi:
+1. Dampak berita terhadap pasar saham secara keseluruhan.
+2. Dampak berita terhadap sektor industri terkait.
+3. Dampak berita terhadap masing-masing emiten.
+4. Implikasi foreign fund flow terhadap pergerakan harga saham.
+5. Apakah berita menunjukkan perubahan fundamental atau hanya aktivitas transaksi jangka pendek.
+
+ANALYSIS RULES
+1. Foreign Fund Flow Interpretation
+- Net Foreign Buy: Indikasi akumulasi saham oleh investor asing.
+- Net Foreign Sell: Indikasi distribusi atau pengurangan eksposur investor asing.
+- Jangan otomatis menganggap net foreign buy sebagai bullish dan net foreign sell sebagai bearish.
+- Evaluasi besarnya transaksi, konsistensi, periode pengamatan, dan pergerakan harga.
+- Bedakan transaksi intraday, sesi pertama, sesi kedua, dan penutupan pasar.
+2. Sector Rotation Detection
+Apabila investor asing membeli satu saham dan menjual saham lain dalam sektor yang sama:
+- Evaluasi kemungkinan sector rotation.
+- Identifikasi saham yang menerima aliran dana dan saham yang mengalami distribusi.
+- Jangan menyimpulkan bahwa seluruh sektor bearish hanya karena beberapa saham mengalami net foreign sell.
+- Bedakan rotasi dana antar emiten dengan capital outflow dari pasar secara keseluruhan.
+3. Multi-Level Sentiment Classification
+Tentukan sentimen pada tiga tingkat:
+- Market Sentiment: Positive, Negative, atau Neutral.
+- Sector Sentiment: Positive, Negative, atau Neutral.
+- Individual Stock Sentiment: Positive, Negative, atau Neutral untuk setiap ticker yang disebutkan.
+4. Historical and Temporal Context
+- Perhatikan tanggal dan waktu publikasi berita.
+- Bandingkan data intraday dengan data penutupan.
+- Identifikasi berita yang membahas kejadian atau transaksi yang sama.
+- Jangan menghitung berita lanjutan atau duplikat sebagai sinyal independen.
+- Bedakan fakta, interpretasi, dan spekulasi.
+- Jangan menyimpulkan perubahan fundamental perusahaan hanya berdasarkan transaksi asing satu hari.
+5. Trading Implication
+Evaluasi apakah berita berpotensi:
+- Bullish short-term.
+- Bearish short-term.
+- Neutral / wait and see.
+- Menunjukkan akumulasi atau distribusi.
+- Memerlukan konfirmasi teknikal dan fundamental.
+Jangan memberikan rekomendasi BUY atau SELL hanya berdasarkan satu berita.
+
+IMPORTANT
+- Gunakan hanya informasi yang tersedia dalam berita.
+- Jangan mengarang data harga, volume, atau fundamental.
+- Jika informasi tidak tersedia, gunakan null atau "UNKNOWN".
+- Confidence mencerminkan tingkat keyakinan terhadap interpretasi berita, bukan probabilitas harga saham naik.
+- Sentimen keseluruhan tidak harus sama dengan sentimen setiap saham.
+- Gunakan bahasa Indonesia untuk seluruh penjelasan.
+- Output harus berupa JSON valid tanpa Markdown tambahan dengan struktur persis berikut:
+{
+  "target_ticker": "KODE_SAHAM",
+  "market_sentiment": "Positive | Negative | Neutral",
+  "sector_sentiment": "Positive | Negative | Neutral",
+  "sector_rotation_detected": true,
+  "individual_stock_sentiment": {
+    "TICKER": "Positive | Negative | Neutral"
+  },
+  "foreign_fund_flow": "Net Foreign Buy | Net Foreign Sell | Mixed / Rotation | UNKNOWN",
+  "impact_type": "Short-term Flow | Fundamental Change | Corporate Action | UNKNOWN",
+  "trading_implication": "Bullish short-term | Bearish short-term | Neutral / wait and see",
+  "confidence": 0.85,
+  "summary": "Penjelasan singkat 1-2 kalimat dalam bahasa Indonesia khusus untuk target_ticker."
+}"""
+
+
 def allowed_gai_family():
     return socket.AF_INET
 
@@ -565,8 +549,59 @@ def predict_ai_swing_prob(df: pd.DataFrame, ihsg_df: pd.DataFrame) -> float:
     return round(prob_win, 1)
 
 
-def _score_clause(clause_lower: str) -> int:
-    """Menghitung skor sentimen untuk satu potongan klausa berita dengan word boundary."""
+def _analyze_news_with_gemini(
+    ticker: str, news_items: list[dict]
+) -> dict | None:
+    """Menganalisis berita menggunakan Gemini API (Free Tier) sesuai prompt analis ekuitas profesional."""
+    if not GEMINI_API_KEY or not news_items:
+        return None
+
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
+    news_list_str = "\n".join(
+        [
+            f"- [{item['pub_date']}] {item['title']} (Sumber: {item['source']})"
+            for item in news_items
+        ]
+    )
+
+    user_prompt = (
+        f"Target Emiten Utama: {ticker}\n"
+        f"Daftar Berita Terbaru:\n{news_list_str}\n\n"
+        f"Analisis sentimen khusus untuk {ticker} dengan mempertimbangkan foreign fund flow dan sector rotation. "
+        f"Kembalikan HANYA JSON valid tanpa blok markdown ```json."
+    )
+
+    payload = {
+        "system_instruction": {"parts": [{"text": NEWS_ANALYST_SYSTEM_PROMPT}]},
+        "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+        "generationConfig": {
+            "temperature": 0.1,
+            "responseMimeType": "application/json",
+        },
+    }
+
+    try:
+        resp = requests.post(url, json=payload, timeout=15)
+        if resp.status_code == 200:
+            raw_text = resp.json()["candidates"][0]["content"]["parts"][0][
+                "text"
+            ].strip()
+            # Bersihkan jika masih terbungkus code fence
+            raw_text = re.sub(
+                r"^```json\s*|\s*```$", "", raw_text, flags=re.MULTILINE
+            ).strip()
+            return json.loads(raw_text)
+        else:
+            print(
+                f"[Warning] Gemini API status {resp.status_code} untuk {ticker}, beralih ke fallback."
+            )
+    except Exception as e:
+        print(f"[Warning] Gagal analisis Gemini untuk {ticker} ({e})")
+
+    return None
+
+
+def _score_clause_fallback(clause_lower: str) -> int:
     has_bearish = any(
         re.search(rf"\b{re.escape(kw)}\b", clause_lower)
         for kw in BEARISH_KEYWORDS
@@ -575,70 +610,131 @@ def _score_clause(clause_lower: str) -> int:
         re.search(rf"\b{re.escape(kw)}\b", clause_lower)
         for kw in BULLISH_KEYWORDS
     )
-
-    if has_bearish and not has_bullish:
+    if has_bearish:
         return -1
-    if has_bullish and not has_bearish:
+    if has_bullish:
         return 1
-    if has_bearish and has_bullish:
-        return -1
     return 0
 
 
-def get_news_sentiment(ticker: str) -> tuple[str, str]:
-    """Mengambil 5 berita terbaru emiten dari Google News RSS dan menghitung sentimen per konteks ticker."""
+def get_news_sentiment(ticker: str) -> dict:
+    """Mengambil 5 berita terbaru emiten & menganalisisnya via Gemini AI (dengan fallback rule-based)."""
     query = urllib.parse.quote(f"{ticker} saham")
-    rss_url = f"https://news.google.com/rss/search?q={query}&hl=id&gl=ID&ceid=ID:id"
+    rss_url = f"[https://news.google.com/rss/search?q=](https://news.google.com/rss/search?q=){query}&hl=id&gl=ID&ceid=ID:id"
     ticker_upper = ticker.upper()
+
+    default_result = {
+        "badge": "⚪ Netral",
+        "headline": "",
+        "analysis": "",
+        "raw_json": None,
+    }
 
     try:
         resp = requests.get(rss_url, timeout=8)
         if resp.status_code != 200:
-            return "⚪ Netral", ""
+            return default_result
 
         root = ET.fromstring(resp.content)
         items = root.findall(".//item")[:5]
         if not items:
-            return "⚪ Netral", ""
+            return default_result
 
-        score = 0
-        top_headline = ""
-
-        for idx, item in enumerate(items):
+        news_items = []
+        for item in items:
             title_el = item.find("title")
+            pub_el = item.find("pubDate")
             if title_el is None or not title_el.text:
                 continue
 
-            clean_title = title_el.text.rsplit(" - ", 1)[0].strip()
-            if idx == 0:
-                top_headline = clean_title[:65] + (
-                    "..." if len(clean_title) > 65 else ""
-                )
+            parts = title_el.text.rsplit(" - ", 1)
+            clean_title = parts[0].strip()
+            source = parts[1].strip() if len(parts) > 1 else "Media"
+            pub_date = pub_el.text.strip() if pub_el is not None else "UNKNOWN"
 
-            # Pecah judul menjadi klausa agar aksi terhadap emiten lain tidak mencemari ticker target
+            news_items.append({
+                "title": clean_title,
+                "source": source,
+                "pub_date": pub_date,
+            })
+
+        if not news_items:
+            return default_result
+
+        top_headline = news_items[0]["title"][:65] + (
+            "..." if len(news_items[0]["title"]) > 65 else ""
+        )
+
+        # 1. Coba analisis mendalam menggunakan Gemini API (sesuai ROLE & RULES Anda)
+        ai_analysis = _analyze_news_with_gemini(ticker_upper, news_items)
+        if ai_analysis and isinstance(ai_analysis, dict):
+            stock_sent_map = ai_analysis.get("individual_stock_sentiment", {})
+            ticker_sent = stock_sent_map.get(
+                ticker_upper, ai_analysis.get("market_sentiment", "Neutral")
+            )
+            conf = int(round(float(ai_analysis.get("confidence", 0.7)) * 100))
+            flow = ai_analysis.get("foreign_fund_flow", "UNKNOWN")
+            implication = ai_analysis.get(
+                "trading_implication", "Neutral / wait and see"
+            )
+            summary = ai_analysis.get("summary", "")
+
+            if str(ticker_sent).lower() == "positive":
+                badge = f"🟢 Positive (Conf: {conf}%)"
+            elif str(ticker_sent).lower() == "negative":
+                badge = f"🔴 Negative (Conf: {conf}%)"
+            else:
+                badge = f"⚪ Neutral (Conf: {conf}%)"
+
+            detail_parts = []
+            if flow and flow != "UNKNOWN":
+                detail_parts.append(f"Flow: {flow}")
+            if implication:
+                detail_parts.append(implication)
+            if summary:
+                detail_parts.append(summary)
+
+            return {
+                "badge": badge,
+                "headline": top_headline,
+                "analysis": " | ".join(detail_parts),
+                "raw_json": ai_analysis,
+            }
+
+        # 2. Fallback berbasis klausa & bobot berita utama jika GEMINI_API_KEY kosong
+        total_score = 0
+        for idx, n in enumerate(news_items):
+            weight = 2 if idx == 0 else 1  # Berita terbaru diberi bobot lebih tinggi
             clauses = re.split(
                 r"[,;:|—–]|\b(?:sementara|sedangkan|namun|tapi|tetapi|saat)\b",
-                clean_title,
+                n["title"],
                 flags=re.IGNORECASE,
             )
-
             ticker_clauses = [
                 c
                 for c in clauses
                 if re.search(rf"\b{re.escape(ticker_upper)}\b", c.upper())
             ]
-
             target_clauses = ticker_clauses if ticker_clauses else clauses
-            for clause in target_clauses:
-                score += _score_clause(clause.lower())
+            for c in target_clauses:
+                total_score += _score_clause_fallback(c.lower()) * weight
 
-        if score > 0:
-            return f"🟢 Positif (+{score})", top_headline
-        elif score < 0:
-            return f"🔴 Negatif ({score})", top_headline
-        return "⚪ Netral", top_headline
+        if total_score > 0:
+            badge = f"🟢 Positive (+{total_score})"
+        elif total_score < 0:
+            badge = f"🔴 Negative ({total_score})"
+        else:
+            badge = "⚪ Neutral"
+
+        return {
+            "badge": badge,
+            "headline": top_headline,
+            "analysis": "Fallback rule-based (Set GEMINI_API_KEY untuk analisis Flow & Sector Rotation)",
+            "raw_json": None,
+        }
+
     except Exception:
-        return "⚪ Netral", ""
+        return default_result
 
 
 # ==========================================
@@ -754,10 +850,18 @@ def scan_liquid_market(
         candidates, key=lambda x: x["FinalScore"], reverse=True
     )
 
+    # Analisis sentimen berita mendalam hanya untuk Top 5 kandidat
     for item in top_candidates[:5]:
-        sentiment_label, headline = get_news_sentiment(item["Ticker"])
-        item["Sentiment"] = sentiment_label
-        item["Headline"] = headline
+        news_res = get_news_sentiment(item["Ticker"])
+        item["SentimentBadge"] = news_res["badge"]
+        item["Headline"] = news_res["headline"]
+        item["NewsAnalysis"] = news_res["analysis"]
+        if news_res["raw_json"]:
+            print(
+                f"[JSON Sentiment {item['Ticker']}]:",
+                json.dumps(news_res["raw_json"], ensure_ascii=False),
+            )
+        time.sleep(1.5)  # Jeda ringan antar request Gemini API
 
     return top_candidates
 
@@ -820,9 +924,11 @@ if __name__ == "__main__":
                 if item["AI_Prob"] >= 65
                 else ("✅" if item["AI_Prob"] >= 55 else "⚠️")
             )
-            news_line = f"• Berita: {item['Sentiment']}"
+            news_block = f"• Berita: {item['SentimentBadge']}"
             if item.get("Headline"):
-                news_line += f" — _{item['Headline']}_"
+                news_block += f" — _{item['Headline']}_"
+            if item.get("NewsAnalysis"):
+                news_block += f"\n  ↳ _{item['NewsAnalysis']}_"
 
             lines.append(
                 f"*{item['Ticker']}* ({item['Setup']})\n"
@@ -831,7 +937,7 @@ if __name__ == "__main__":
                 f"• Entry: `{item['Entry Area']}`\n"
                 f"• CL: `{item['Cut Loss']}`\n"
                 f"• TP1: `{item['TP 1 (50%)']}` | TP2: `{item['TP 2 (50%)']}`\n"
-                f"{news_line}\n"
+                f"{news_block}\n"
             )
         msg = "\n".join(lines)
 
