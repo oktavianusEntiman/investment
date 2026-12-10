@@ -33,6 +33,7 @@ HISTORICAL_ENDPOINT = "https://use.api.co.id/stock/idx/prices"
 HEADERS = {"x-api-co-id": API_CO_ID_KEY, "Accept": "application/json"}
 
 WIB = ZoneInfo("Asia/Jakarta")
+_CACHED_GEMINI_MODEL: str | None = None
 
 DEFAULT_LIQUID_UNIVERSE = [
     "ACES", "ADMR", "ADRO", "AKRA", "AMMN", "AMRT", "ANTM", "ARTO", "ASII",
@@ -43,12 +44,11 @@ DEFAULT_LIQUID_UNIVERSE = [
     "SMRA", "TLKM", "TOWR", "UNTR", "UNVR",
 ]
 
-# Fallback keywords jika GEMINI_API_KEY tidak diisi
 BULLISH_KEYWORDS = {
     "laba naik", "melonjak", "dividen", "buyback", "akuisisi", "ekspansi",
     "rekor", "tumbuh", "positif", "menguat", "rekomendasi beli", "target harga",
-    "prospek cerah", "kontrak baru", "surplus", "untung", "cuan", "borong",
-    "akumulasi", "net buy", "beli bersih", "serok", "katalis positif",
+    "prospek cerah", "prospek", "kontrak baru", "kontrak triliunan", "surplus",
+    "untung", "cuan", "borong", "akumulasi", "net buy", "beli bersih", "serok",
 }
 
 BEARISH_KEYWORDS = {
@@ -145,6 +145,9 @@ def get_state_worksheet():
         return None
     try:
         creds_dict = json.loads(GCP_SA_KEY)
+        if not isinstance(creds_dict, dict):
+            print("[Warning] GCP_SA_KEY bukan format JSON dictionary yang valid, skip Google Sheets.")
+            return None
         scopes = ["https://www.googleapis.com/auth/spreadsheets"]
         creds = Credentials.from_service_account_info(creds_dict, scopes=scopes)
         client = gspread.authorize(creds)
@@ -549,25 +552,67 @@ def predict_ai_swing_prob(df: pd.DataFrame, ihsg_df: pd.DataFrame) -> float:
     return round(prob_win, 1)
 
 
+def _get_available_gemini_model() -> str:
+    """Mencari model Gemini Flash aktif untuk API key ini dengan prioritas gemini-3.5-flash-lite."""
+    global _CACHED_GEMINI_MODEL
+    if _CACHED_GEMINI_MODEL:
+        return _CACHED_GEMINI_MODEL
+
+    preferred_models = [
+        "gemini-3.5-flash-lite",
+        "gemini-3.5-flash",
+        "gemini-3.0-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-2.0-flash",
+    ]
+
+    try:
+        list_url = f"https://generativelanguage.googleapis.com/v1beta/models?key={GEMINI_API_KEY}"
+        resp = requests.get(list_url, timeout=10)
+        if resp.status_code == 200:
+            models = resp.json().get("models", [])
+            valid_flash = [
+                m["name"].replace("models/", "")
+                for m in models
+                if "generateContent" in m.get("supportedGenerationMethods", [])
+                and "flash" in m.get("name", "").lower()
+            ]
+            for preferred in preferred_models:
+                if preferred in valid_flash:
+                    _CACHED_GEMINI_MODEL = preferred
+                    print(f"[Info] Menggunakan model Gemini: {_CACHED_GEMINI_MODEL}")
+                    return preferred
+            if valid_flash:
+                _CACHED_GEMINI_MODEL = valid_flash[0]
+                print(f"[Info] Menggunakan model Gemini: {_CACHED_GEMINI_MODEL}")
+                return valid_flash[0]
+    except Exception as e:
+        print(f"[Warning] Error cek daftar model Gemini: {e}")
+
+    _CACHED_GEMINI_MODEL = "gemini-3.5-flash-lite"
+    return _CACHED_GEMINI_MODEL
+
+
 def _analyze_news_with_gemini(
     ticker: str, news_items: list[dict]
 ) -> dict | None:
-    """Menganalisis berita menggunakan Gemini API (Free Tier) sesuai prompt analis ekuitas profesional."""
+    """Menganalisis berita menggunakan Gemini API sesuai prompt analis ekuitas profesional."""
     if not GEMINI_API_KEY or not news_items:
         return None
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
-    news_list_str = "\n".join(
-        [
-            f"- [{item['pub_date']}] {item['title']} (Sumber: {item['source']})"
-            for item in news_items
-        ]
-    )
+    model_name = _get_available_gemini_model()
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
+
+    news_list_str = "\n".join([
+        f"- [{item['pub_date']}] {item['title']} (Sumber: {item['source']})"
+        for item in news_items
+    ])
 
     user_prompt = (
         f"Target Emiten Utama: {ticker}\n"
         f"Daftar Berita Terbaru:\n{news_list_str}\n\n"
-        f"Analisis sentimen khusus untuk {ticker} dengan mempertimbangkan foreign fund flow dan sector rotation. "
+        f"Analisis sentimen khusus untuk {ticker} dengan mempertimbangkan foreign fund flow, "
+        f"dampak kontrak/fundamental, dan sector rotation. "
         f"Kembalikan HANYA JSON valid tanpa blok markdown ```json."
     )
 
@@ -586,14 +631,13 @@ def _analyze_news_with_gemini(
             raw_text = resp.json()["candidates"][0]["content"]["parts"][0][
                 "text"
             ].strip()
-            # Bersihkan jika masih terbungkus code fence
             raw_text = re.sub(
                 r"^```json\s*|\s*```$", "", raw_text, flags=re.MULTILINE
             ).strip()
             return json.loads(raw_text)
         else:
             print(
-                f"[Warning] Gemini API status {resp.status_code} untuk {ticker}, beralih ke fallback."
+                f"[Warning] Gemini API ({model_name}) status {resp.status_code} untuk {ticker}: {resp.text[:200]}"
             )
     except Exception as e:
         print(f"[Warning] Gagal analisis Gemini untuk {ticker} ({e})")
@@ -601,24 +645,10 @@ def _analyze_news_with_gemini(
     return None
 
 
-def _score_clause_fallback(clause_lower: str) -> int:
-    has_bearish = any(
-        re.search(rf"\b{re.escape(kw)}\b", clause_lower)
-        for kw in BEARISH_KEYWORDS
-    )
-    has_bullish = any(
-        re.search(rf"\b{re.escape(kw)}\b", clause_lower)
-        for kw in BULLISH_KEYWORDS
-    )
-    if has_bearish:
-        return -1
-    if has_bullish:
-        return 1
-    return 0
-
-
-def _fetch_rss_items(rss_url: str, ticker_upper: str | None = None) -> list[dict]:
-    """Mengambil item berita dari URL RSS dengan header browser agar tidak diblokir GitHub Actions."""
+def _fetch_rss_items(
+    rss_url: str, ticker_upper: str | None = None
+) -> list[dict]:
+    """Mengambil item berita dari URL RSS dengan header browser."""
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -643,8 +673,9 @@ def _fetch_rss_items(rss_url: str, ticker_upper: str | None = None) -> list[dict
             continue
 
         raw_title = title_el.text.strip()
-        # Jika feed umum (misal CNBC/Kontan), saring hanya yang menyebut kode saham
-        if ticker_upper and not re.search(rf"\b{re.escape(ticker_upper)}\b", raw_title.upper()):
+        if ticker_upper and not re.search(
+            rf"\b{re.escape(ticker_upper)}\b", raw_title.upper()
+        ):
             continue
 
         parts = raw_title.rsplit(" - ", 1)
@@ -663,11 +694,27 @@ def _fetch_rss_items(rss_url: str, ticker_upper: str | None = None) -> list[dict
     return results
 
 
+def _score_clause_fallback(clause_lower: str) -> int:
+    has_bearish = any(
+        re.search(rf"\b{re.escape(kw)}\b", clause_lower)
+        for kw in BEARISH_KEYWORDS
+    )
+    has_bullish = any(
+        re.search(rf"\b{re.escape(kw)}\b", clause_lower)
+        for kw in BULLISH_KEYWORDS
+    )
+    if has_bearish:
+        return -1
+    if has_bullish:
+        return 1
+    return 0
+
+
 def get_news_sentiment(ticker: str) -> dict:
-    """Mengambil 5 berita terbaru emiten (Google News + Fallback RSS) & menganalisisnya via Gemini AI."""
+    """Mengambil 5 berita terbaru emiten & menganalisisnya via Gemini AI (dengan fallback rule-based)."""
     ticker_upper = ticker.upper()
     query = urllib.parse.quote(f"{ticker_upper} saham")
-    google_rss = f"https://news.google.com/rss/search?q={query}&hl=id&gl=ID&ceid=ID:id"
+    google_rss = f"[https://news.google.com/rss/search?q=](https://news.google.com/rss/search?q=){query}&hl=id&gl=ID&ceid=ID:id"
 
     default_result = {
         "badge": "⚪ Neutral (Berita Tidak Tersedia)",
@@ -677,18 +724,18 @@ def get_news_sentiment(ticker: str) -> dict:
     }
 
     try:
-        # 1. Sumber utama: Google News RSS
         news_items = _fetch_rss_items(google_rss)
 
-        # 2. Sumber cadangan jika Google News memblokir IP GitHub Actions
         if not news_items:
             backup_feeds = [
-                "https://www.cnbcindonesia.com/market/rss",
-                "https://rss.kontan.co.id/news/investasi",
+                "[https://www.cnbcindonesia.com/market/rss](https://www.cnbcindonesia.com/market/rss)",
+                "[https://rss.kontan.co.id/news/investasi](https://rss.kontan.co.id/news/investasi)",
             ]
             for feed_url in backup_feeds:
                 try:
-                    news_items.extend(_fetch_rss_items(feed_url, ticker_upper=ticker_upper))
+                    news_items.extend(
+                        _fetch_rss_items(feed_url, ticker_upper=ticker_upper)
+                    )
                     if len(news_items) >= 3:
                         break
                 except Exception as fe:
@@ -702,7 +749,7 @@ def get_news_sentiment(ticker: str) -> dict:
             "..." if len(news_items[0]["title"]) > 65 else ""
         )
 
-        # 3. Analisis mendalam menggunakan Gemini API
+        # 1. Analisis mendalam menggunakan Gemini API
         ai_analysis = _analyze_news_with_gemini(ticker_upper, news_items)
         if ai_analysis and isinstance(ai_analysis, dict):
             stock_sent_map = ai_analysis.get("individual_stock_sentiment", {})
@@ -738,7 +785,7 @@ def get_news_sentiment(ticker: str) -> dict:
                 "raw_json": ai_analysis,
             }
 
-        # 4. Fallback rule-based jika GEMINI_API_KEY kosong atau limit
+        # 2. Fallback rule-based
         total_score = 0
         for idx, n in enumerate(news_items):
             weight = 2 if idx == 0 else 1
@@ -888,7 +935,6 @@ def scan_liquid_market(
         candidates, key=lambda x: x["FinalScore"], reverse=True
     )
 
-    # Analisis sentimen berita mendalam hanya untuk Top 5 kandidat
     for item in top_candidates[:5]:
         news_res = get_news_sentiment(item["Ticker"])
         item["SentimentBadge"] = news_res["badge"]
@@ -899,7 +945,7 @@ def scan_liquid_market(
                 f"[JSON Sentiment {item['Ticker']}]:",
                 json.dumps(news_res["raw_json"], ensure_ascii=False),
             )
-        time.sleep(1.5)  # Jeda ringan antar request Gemini API
+        time.sleep(1.5)
 
     return top_candidates
 
