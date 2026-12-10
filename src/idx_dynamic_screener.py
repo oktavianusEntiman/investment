@@ -10,6 +10,9 @@ from datetime import datetime, timedelta
 API_CO_ID_KEY = os.getenv("API_CO_ID_KEY")
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
+# API_CO_ID_KEY = "gTua2TuplZzIPsKc6GqJeGPEXxe134iMNK2gLiDB9pk7aXEKPt"
+# TELEGRAM_BOT_TOKEN = "9142163305:AAGl_bNgEG2S86HMO3Riktzbsp4m0iRyq2k"
+# TELEGRAM_CHAT_ID = "987492264"
 
 BASE_URL = "https://use.api.co.id/stock/idx"
 HEADERS = {
@@ -65,28 +68,49 @@ def get_dynamic_lq45_watchlist(force_refresh: bool = False) -> list:
         json.dump(tickers, f, indent=2)
     return tickers
 
+HISTORICAL_ENDPOINT = "https://use.api.co.id/stock/idx/prices"  # Sesuaikan dengan hasil tes Langkah 1
+
 def get_idx_data(ticker: str, days: int = 120) -> pd.DataFrame:
     end_date = datetime.now().strftime("%Y-%m-%d")
     start_date = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
     
-    url = f"{BASE_URL}/{ticker}/historical"
-    resp = requests.get(
-        url,
-        headers=HEADERS,
-        params={"start_date": start_date, "end_date": end_date},
-        timeout=15
-    )
-    resp.raise_for_status()
-    payload = resp.json()
-    
-    records = payload.get("data", payload) if isinstance(payload, dict) else payload
-    if isinstance(records, dict) and "results" in records:
-        records = records["results"]
-        
-    df = pd.DataFrame(records)
-    if df.empty:
-        return df
+    records = []
+    # 1. Coba tarik dari API.co.id
+    if API_CO_ID_KEY:
+        try:
+            resp = requests.get(
+                HISTORICAL_ENDPOINT,
+                headers=HEADERS,
+                params={"symbol": ticker, "start_date": start_date, "end_date": end_date},
+                timeout=15
+            )
+            if resp.status_code == 200:
+                payload = resp.json()
+                records = payload.get("data", payload) if isinstance(payload, dict) else payload
+                if isinstance(records, dict) and "results" in records:
+                    records = records["results"]
+        except Exception:
+            pass
 
+    # 2. Fallback otomatis jika endpoint API.co.id belum sesuai / limit habis
+    if not records:
+        yf_url = f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}.JK"
+        r = requests.get(yf_url, params={"range": "6mo", "interval": "1d"}, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
+        if r.status_code == 200:
+            res = r.json()["chart"]["result"][0]
+            q = res["indicators"]["quote"][0]
+            df = pd.DataFrame({
+                "date": pd.to_datetime(res["timestamp"], unit="s"),
+                "open": q["open"],
+                "high": q["high"],
+                "low": q["low"],
+                "close": q["close"],
+                "volume": q["volume"]
+            })
+            return df.dropna(subset=["close"]).sort_values("date").reset_index(drop=True)
+        return pd.DataFrame()
+
+    df = pd.DataFrame(records)
     col_map = {}
     for col in df.columns:
         c = col.lower()
