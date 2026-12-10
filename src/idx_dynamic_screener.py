@@ -1,7 +1,11 @@
 import os
 import json
 import time
+import socket
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+import urllib3.util.connection as urllib3_cn
 import pandas as pd
 import numpy as np
 from datetime import datetime, timedelta
@@ -31,19 +35,40 @@ DEFAULT_LIQUID_UNIVERSE = [
     "SMRA", "TLKM", "TOWR", "UNTR", "UNVR"
 ]
 
+# Paksa urllib3 memakai IPv4 (menghindari ConnectionResetError IPv6 di GitHub Actions)
+def allowed_gai_family():
+    return socket.AF_INET
+
+urllib3_cn.allowed_gai_family = allowed_gai_family
+
 def send_telegram_alert(message: str):
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         print("Telegram credentials tidak ditemukan. Output lokal:\n", message)
         return
+
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     payload = {
         "chat_id": TELEGRAM_CHAT_ID,
         "text": message,
         "parse_mode": "Markdown"
     }
-    resp = requests.post(url, json=payload, timeout=10)
-    if resp.status_code != 200:
-        print("Gagal kirim Telegram:", resp.text)
+
+    session = requests.Session()
+    retries = Retry(total=3, backoff_factor=1.5, status_forcelist=[429, 500, 502, 503, 504])
+    session.mount("https://", HTTPAdapter(max_retries=retries))
+
+    for attempt in range(3):
+        try:
+            resp = session.post(url, json=payload, timeout=15)
+            if resp.status_code == 200:
+                print("Berhasil terkirim ke Telegram!")
+                return
+            else:
+                print("Gagal kirim Telegram:", resp.text)
+                return
+        except requests.exceptions.RequestException as e:
+            print(f"Percobaan {attempt + 1} gagal ({e}), mencoba ulang...")
+            time.sleep(2)
 
 def get_dynamic_lq45_watchlist(force_refresh: bool = False) -> list:
     if not force_refresh and os.path.exists(CACHE_FILE):
