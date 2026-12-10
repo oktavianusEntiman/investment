@@ -617,55 +617,92 @@ def _score_clause_fallback(clause_lower: str) -> int:
     return 0
 
 
+def _fetch_rss_items(rss_url: str, ticker_upper: str | None = None) -> list[dict]:
+    """Mengambil item berita dari URL RSS dengan header browser agar tidak diblokir GitHub Actions."""
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/124.0.0.0 Safari/537.36"
+        ),
+        "Accept": "application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
+        "Accept-Language": "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7",
+    }
+    resp = requests.get(rss_url, headers=headers, timeout=12)
+    if resp.status_code != 200:
+        print(f"[Warning] RSS status {resp.status_code} untuk URL: {rss_url}")
+        return []
+
+    root = ET.fromstring(resp.content)
+    items = root.findall(".//item")
+    results = []
+    for item in items:
+        title_el = item.find("title")
+        pub_el = item.find("pubDate")
+        if title_el is None or not title_el.text:
+            continue
+
+        raw_title = title_el.text.strip()
+        # Jika feed umum (misal CNBC/Kontan), saring hanya yang menyebut kode saham
+        if ticker_upper and not re.search(rf"\b{re.escape(ticker_upper)}\b", raw_title.upper()):
+            continue
+
+        parts = raw_title.rsplit(" - ", 1)
+        clean_title = parts[0].strip()
+        source = parts[1].strip() if len(parts) > 1 else "Media Pasar Modal"
+        pub_date = pub_el.text.strip() if pub_el is not None else "UNKNOWN"
+
+        results.append({
+            "title": clean_title,
+            "source": source,
+            "pub_date": pub_date,
+        })
+        if len(results) >= 5:
+            break
+
+    return results
+
+
 def get_news_sentiment(ticker: str) -> dict:
-    """Mengambil 5 berita terbaru emiten & menganalisisnya via Gemini AI (dengan fallback rule-based)."""
-    query = urllib.parse.quote(f"{ticker} saham")
-    rss_url = f"[https://news.google.com/rss/search?q=](https://news.google.com/rss/search?q=){query}&hl=id&gl=ID&ceid=ID:id"
+    """Mengambil 5 berita terbaru emiten (Google News + Fallback RSS) & menganalisisnya via Gemini AI."""
     ticker_upper = ticker.upper()
+    query = urllib.parse.quote(f"{ticker_upper} saham")
+    google_rss = f"https://news.google.com/rss/search?q={query}&hl=id&gl=ID&ceid=ID:id"
 
     default_result = {
-        "badge": "⚪ Netral",
+        "badge": "⚪ Neutral (Berita Tidak Tersedia)",
         "headline": "",
         "analysis": "",
         "raw_json": None,
     }
 
     try:
-        resp = requests.get(rss_url, timeout=8)
-        if resp.status_code != 200:
-            return default_result
+        # 1. Sumber utama: Google News RSS
+        news_items = _fetch_rss_items(google_rss)
 
-        root = ET.fromstring(resp.content)
-        items = root.findall(".//item")[:5]
-        if not items:
-            return default_result
-
-        news_items = []
-        for item in items:
-            title_el = item.find("title")
-            pub_el = item.find("pubDate")
-            if title_el is None or not title_el.text:
-                continue
-
-            parts = title_el.text.rsplit(" - ", 1)
-            clean_title = parts[0].strip()
-            source = parts[1].strip() if len(parts) > 1 else "Media"
-            pub_date = pub_el.text.strip() if pub_el is not None else "UNKNOWN"
-
-            news_items.append({
-                "title": clean_title,
-                "source": source,
-                "pub_date": pub_date,
-            })
+        # 2. Sumber cadangan jika Google News memblokir IP GitHub Actions
+        if not news_items:
+            backup_feeds = [
+                "https://www.cnbcindonesia.com/market/rss",
+                "https://rss.kontan.co.id/news/investasi",
+            ]
+            for feed_url in backup_feeds:
+                try:
+                    news_items.extend(_fetch_rss_items(feed_url, ticker_upper=ticker_upper))
+                    if len(news_items) >= 3:
+                        break
+                except Exception as fe:
+                    print(f"[Warning] Gagal backup RSS {feed_url}: {fe}")
 
         if not news_items:
+            print(f"[Info] Tidak ada berita ditemukan untuk {ticker_upper}.")
             return default_result
 
         top_headline = news_items[0]["title"][:65] + (
             "..." if len(news_items[0]["title"]) > 65 else ""
         )
 
-        # 1. Coba analisis mendalam menggunakan Gemini API (sesuai ROLE & RULES Anda)
+        # 3. Analisis mendalam menggunakan Gemini API
         ai_analysis = _analyze_news_with_gemini(ticker_upper, news_items)
         if ai_analysis and isinstance(ai_analysis, dict):
             stock_sent_map = ai_analysis.get("individual_stock_sentiment", {})
@@ -701,10 +738,10 @@ def get_news_sentiment(ticker: str) -> dict:
                 "raw_json": ai_analysis,
             }
 
-        # 2. Fallback berbasis klausa & bobot berita utama jika GEMINI_API_KEY kosong
+        # 4. Fallback rule-based jika GEMINI_API_KEY kosong atau limit
         total_score = 0
         for idx, n in enumerate(news_items):
-            weight = 2 if idx == 0 else 1  # Berita terbaru diberi bobot lebih tinggi
+            weight = 2 if idx == 0 else 1
             clauses = re.split(
                 r"[,;:|—–]|\b(?:sementara|sedangkan|namun|tapi|tetapi|saat)\b",
                 n["title"],
@@ -729,11 +766,12 @@ def get_news_sentiment(ticker: str) -> dict:
         return {
             "badge": badge,
             "headline": top_headline,
-            "analysis": "Fallback rule-based (Set GEMINI_API_KEY untuk analisis Flow & Sector Rotation)",
+            "analysis": "Rule-based sentiment",
             "raw_json": None,
         }
 
-    except Exception:
+    except Exception as e:
+        print(f"[Error] get_news_sentiment({ticker_upper}): {e}")
         return default_result
 
 
