@@ -5,6 +5,10 @@ on:
   schedule:
     - cron: '5 * * * *'   # Berjalan setiap jam pada menit ke-05
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false   # Antrekan run baru tanpa membatalkan run yang sedang berjalan
+
 jobs:
   run-quant:
     runs-on: ubuntu-latest
@@ -16,9 +20,12 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+          cache: 'pip'
 
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
 
       - name: Run Crypto & US Quant
         env:

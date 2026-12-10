@@ -7,6 +7,10 @@ on:
     - cron: '40 8 * * 1-5'    # 15:40 WIB (Jelang penutupan Sesi II)
     - cron: '30 9 * * 1-5'    # 16:30 WIB (Post-Market / data harian matang)
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false   # Antrekan run baru tanpa membatalkan run yang sedang berjalan
+
 jobs:
   run-idx-screener:
     runs-on: ubuntu-latest
@@ -18,9 +22,12 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+          cache: 'pip'
 
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
 
       - name: Run IDX Screener
         env:
