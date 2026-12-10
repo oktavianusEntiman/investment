@@ -28,8 +28,8 @@ GCP_SA_KEY = os.getenv("GCP_SA_KEY")
 GSHEET_ID = os.getenv("GSHEET_ID")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 
-BASE_URL = "https://use.api.co.id/stock/idx"
-HISTORICAL_ENDPOINT = "https://use.api.co.id/stock/idx/prices"
+BASE_URL = "https://" + "use.api.co.id/stock/idx"
+HISTORICAL_ENDPOINT = "https://" + "use.api.co.id/stock/idx/prices"
 HEADERS = {"x-api-co-id": API_CO_ID_KEY, "Accept": "application/json"}
 
 WIB = ZoneInfo("Asia/Jakarta")
@@ -59,73 +59,30 @@ BEARISH_KEYWORDS = {
     "sanksi", "utang", "melemah",
 }
 
-NEWS_ANALYST_SYSTEM_PROMPT = """ROLE: PROFESSIONAL INDONESIAN EQUITY NEWS SENTIMENT ANALYST
-Analisis berita saham menggunakan pendekatan financial news sentiment analysis, market context analysis, dan foreign fund flow interpretation.
+NEWS_ANALYST_SYSTEM_PROMPT = """ROLE: STRICT SINGLE-STOCK EQUITY NEWS SENTIMENT ANALYST
+Tugas Anda adalah menilai sentimen berita HANYA untuk satu emiten target (target_ticker) berdasarkan fakta yang tertulis di dalam berita.
 
-OBJECTIVES
-Jangan hanya menentukan sentimen berdasarkan kata-kata positif atau negatif dalam judul berita.
-Evaluasi:
-1. Dampak berita terhadap pasar saham secara keseluruhan.
-2. Dampak berita terhadap sektor industri terkait.
-3. Dampak berita terhadap masing-masing emiten.
-4. Implikasi foreign fund flow terhadap pergerakan harga saham.
-5. Apakah berita menunjukkan perubahan fundamental atau hanya aktivitas transaksi jangka pendek.
-
-ANALYSIS RULES
-1. Foreign Fund Flow Interpretation
-- Net Foreign Buy: Indikasi akumulasi saham oleh investor asing.
-- Net Foreign Sell: Indikasi distribusi atau pengurangan eksposur investor asing.
-- Jangan otomatis menganggap net foreign buy sebagai bullish dan net foreign sell sebagai bearish.
-- Evaluasi besarnya transaksi, konsistensi, periode pengamatan, dan pergerakan harga.
-- Bedakan transaksi intraday, sesi pertama, sesi kedua, dan penutupan pasar.
-2. Sector Rotation Detection
-Apabila investor asing membeli satu saham dan menjual saham lain dalam sektor yang sama:
-- Evaluasi kemungkinan sector rotation.
-- Identifikasi saham yang menerima aliran dana dan saham yang mengalami distribusi.
-- Jangan menyimpulkan bahwa seluruh sektor bearish hanya karena beberapa saham mengalami net foreign sell.
-- Bedakan rotasi dana antar emiten dengan capital outflow dari pasar secara keseluruhan.
-3. Multi-Level Sentiment Classification
-Tentukan sentimen pada tiga tingkat:
-- Market Sentiment: Positive, Negative, atau Neutral.
-- Sector Sentiment: Positive, Negative, atau Neutral.
-- Individual Stock Sentiment: Positive, Negative, atau Neutral untuk setiap ticker yang disebutkan.
-4. Historical and Temporal Context
-- Perhatikan tanggal dan waktu publikasi berita.
-- Bandingkan data intraday dengan data penutupan.
-- Identifikasi berita yang membahas kejadian atau transaksi yang sama.
-- Jangan menghitung berita lanjutan atau duplikat sebagai sinyal independen.
-- Bedakan fakta, interpretasi, dan spekulasi.
-- Jangan menyimpulkan perubahan fundamental perusahaan hanya berdasarkan transaksi asing satu hari.
-5. Trading Implication
-Evaluasi apakah berita berpotensi:
-- Bullish short-term.
-- Bearish short-term.
-- Neutral / wait and see.
-- Menunjukkan akumulasi atau distribusi.
-- Memerlukan konfirmasi teknikal dan fundamental.
-Jangan memberikan rekomendasi BUY atau SELL hanya berdasarkan satu berita.
-
-IMPORTANT
-- Gunakan hanya informasi yang tersedia dalam berita.
-- Jangan mengarang data harga, volume, atau fundamental.
-- Jika informasi tidak tersedia, gunakan null atau "UNKNOWN".
-- Confidence mencerminkan tingkat keyakinan terhadap interpretasi berita, bukan probabilitas harga saham naik.
-- Sentimen keseluruhan tidak harus sama dengan sentimen setiap saham.
-- Gunakan bahasa Indonesia untuk seluruh penjelasan.
-- Output harus berupa JSON valid tanpa Markdown tambahan dengan struktur persis berikut:
+ATURAN KETAT:
+1. Fokus Mutlak pada target_ticker:
+  - Nilai dampak berita HANYA terhadap target_ticker.
+  - Jangan melebar ke sentimen IHSG, pasar global, atau rata-rata sektor perbankan/industri secara umum.
+  - Jika berita menyebut sektor menguat tetapi target_ticker dijual asing, sentiment untuk target_ticker tetap NEGATIVE.
+2. Konteks Komparasi & Rotasi Emiten:
+  - Jika investor asing membeli saham lain (misal BBCA) dan menjual target_ticker (misal BBNI atau BBRI), maka sentiment untuk target_ticker adalah NEGATIVE.
+  - Jika target_ticker mengalami net foreign sell atau tekanan jual, sentiment adalah NEGATIVE.
+  - Jika target_ticker menerima net foreign buy, akumulasi, dividen, atau kontrak baru/ekspansi, sentiment adalah POSITIVE.
+  - Jika berita hanya menyebutkan nama target_ticker secara pasif tanpa katalis positif/negatif yang jelas, sentiment adalah NEUTRAL.
+3. Prioritas Berita Utama (Berita #1):
+  - Jadikan Berita #1 (berita paling atas/terbaru) sebagai acuan utama penilaian. Gunakan berita #2-#3 hanya jika membahas kejadian yang sama untuk melengkapi konteks.
+  - Jangan campur adukkan berita positif dari hari berbeda untuk menetralkan berita negatif hari ini.
+4. Larangan:
+  - Jangan mengarang fundamental perusahaan jika tidak tertulis di berita.
+  - Output HARUS berupa JSON valid tanpa blok Markdown dengan struktur berikut:
 {
   "target_ticker": "KODE_SAHAM",
-  "market_sentiment": "Positive | Negative | Neutral",
-  "sector_sentiment": "Positive | Negative | Neutral",
-  "sector_rotation_detected": true,
-  "individual_stock_sentiment": {
-    "TICKER": "Positive | Negative | Neutral"
-  },
-  "foreign_fund_flow": "Net Foreign Buy | Net Foreign Sell | Mixed / Rotation | UNKNOWN",
-  "impact_type": "Short-term Flow | Fundamental Change | Corporate Action | UNKNOWN",
-  "trading_implication": "Bullish short-term | Bearish short-term | Neutral / wait and see",
-  "confidence": 0.85,
-  "summary": "Penjelasan singkat 1-2 kalimat dalam bahasa Indonesia khusus untuk target_ticker."
+  "sentiment": "Positive | Negative | Neutral",
+  "confidence": 0.90,
+  "summary": "Penjelasan 1 kalimat padat mengapa berita utama tersebut positif, negatif, atau netral khusus untuk target_ticker."
 }"""
 
 
@@ -148,7 +105,7 @@ def get_state_worksheet():
         if not isinstance(creds_dict, dict):
             print("[Warning] GCP_SA_KEY bukan format JSON dictionary yang valid, skip Google Sheets.")
             return None
-        scopes = ["https://www.googleapis.com/auth/spreadsheets"]
+        scopes = ["https://" + "www.googleapis.com/auth/spreadsheets"]
         creds = Credentials.from_service_account_info(creds_dict, scopes=scopes)
         client = gspread.authorize(creds)
         sheet = client.open_by_key(GSHEET_ID)
@@ -200,7 +157,7 @@ def send_telegram_alert(message: str):
         print("Telegram credentials tidak ditemukan. Output lokal:\n", message)
         return
 
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    url = "https://" + f"api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     payload = {
         "chat_id": TELEGRAM_CHAT_ID,
         "text": message,
@@ -236,7 +193,7 @@ def send_telegram_alert(message: str):
 def get_national_holiday_name(now_wib: datetime) -> str | None:
     today_str = now_wib.strftime("%Y-%m-%d")
     try:
-        url = f"https://api-harilibur.vercel.app/api?month={now_wib.month}&year={now_wib.year}"
+        url = "https://" + f"api-harilibur.vercel.app/api?month={now_wib.month}&year={now_wib.year}"
         resp = requests.get(url, timeout=8)
         if resp.status_code == 200:
             holidays = resp.json()
@@ -347,7 +304,7 @@ def get_dynamic_lq45_watchlist(
 
 def get_ihsg_context() -> tuple[pd.DataFrame, str]:
     """Mengambil data IHSG 2 tahun terakhir dari Yahoo Finance untuk fitur AI & status pasar."""
-    yf_url = "https://query1.finance.yahoo.com/v8/finance/chart/%5EJKSE"
+    yf_url = "https://" + "query1.finance.yahoo.com/v8/finance/chart/%5EJKSE"
     try:
         r = requests.get(
             yf_url,
@@ -424,7 +381,7 @@ def get_idx_data(ticker: str, days: int = 730) -> pd.DataFrame:
             pass
 
     if not records:
-        yf_url = f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}.JK"
+        yf_url = "https://" + f"query1.finance.yahoo.com/v8/finance/chart/{ticker}.JK"
         r = requests.get(
             yf_url,
             params={"range": "2y", "interval": "1d"},
@@ -568,7 +525,8 @@ def _get_available_gemini_model() -> str:
 
     try:
         list_url = (
-            "https://generativelanguage.googleapis.com/v1beta/models?key="
+            "https://"
+            + "generativelanguage.googleapis.com/v1beta/models?key="
             + GEMINI_API_KEY
         )
         resp = requests.get(list_url, timeout=10)
@@ -599,36 +557,42 @@ def _get_available_gemini_model() -> str:
 def _analyze_news_with_gemini(
     ticker: str, news_items: list[dict]
 ) -> dict | None:
-    """Menganalisis berita menggunakan Gemini API sesuai prompt analis ekuitas profesional."""
+    """Menganalisis berita utama secara fokus untuk satu emiten target."""
     if not GEMINI_API_KEY or not news_items:
         return None
 
     model_name = _get_available_gemini_model()
     url = (
-        "https://generativelanguage.googleapis.com/v1beta/models/"
+        "https://"
+        + "generativelanguage.googleapis.com/v1beta/models/"
         + model_name
         + ":generateContent?key="
         + GEMINI_API_KEY
     )
 
-    news_list_str = "\n".join([
-        f"- [{item['pub_date']}] {item['title']} (Sumber: {item['source']})"
-        for item in news_items
-    ])
+    top_news = news_items[:3]
+    news_lines = []
+    for i, item in enumerate(top_news):
+        label = (
+            "BERITA UTAMA (ACUAN)" if i == 0 else f"Berita Pendukung #{i + 1}"
+        )
+        news_lines.append(
+            f"- [{label}] [{item['pub_date']}] {item['title']} (Sumber: {item['source']})"
+        )
 
     user_prompt = (
-        f"Target Emiten Utama: {ticker}\n"
-        f"Daftar Berita Terbaru:\n{news_list_str}\n\n"
-        f"Analisis sentimen khusus untuk {ticker} dengan mempertimbangkan foreign fund flow, "
-        f"dampak kontrak/fundamental, dan sector rotation. "
-        f"Kembalikan HANYA JSON valid tanpa blok markdown ```json."
+        f"Target Emiten: {ticker}\n"
+        f"Daftar Berita:\n"
+        + "\n".join(news_lines)
+        + f"\n\nTentukan apakah BERITA UTAMA berdampak Positive, Negative, atau Neutral khusus bagi saham {ticker}. "
+        f"Kembalikan HANYA JSON valid."
     )
 
     payload = {
         "system_instruction": {"parts": [{"text": NEWS_ANALYST_SYSTEM_PROMPT}]},
         "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
         "generationConfig": {
-            "temperature": 0.1,
+            "temperature": 0.0,
             "responseMimeType": "application/json",
         },
     }
@@ -723,7 +687,8 @@ def get_news_sentiment(ticker: str) -> dict:
     ticker_upper = ticker.upper()
     query = urllib.parse.quote(f"{ticker_upper} saham")
     google_rss = (
-        "https://news.google.com/rss/search?q="
+        "https://"
+        + "news.google.com/rss/search?q="
         + query
         + "&hl=id&gl=ID&ceid=ID:id"
     )
@@ -740,8 +705,8 @@ def get_news_sentiment(ticker: str) -> dict:
 
         if not news_items:
             backup_feeds = [
-                "[https://www.cnbcindonesia.com/market/rss](https://www.cnbcindonesia.com/market/rss)",
-                "[https://rss.kontan.co.id/news/investasi](https://rss.kontan.co.id/news/investasi)",
+                "https://" + "www.cnbcindonesia.com/market/rss",
+                "https://" + "rss.kontan.co.id/news/investasi",
             ]
             for feed_url in backup_feeds:
                 try:
@@ -761,39 +726,24 @@ def get_news_sentiment(ticker: str) -> dict:
             "..." if len(news_items[0]["title"]) > 65 else ""
         )
 
-        # 1. Analisis mendalam menggunakan Gemini API
+        # 1. Analisis fokus pada berita utama menggunakan Gemini API
         ai_analysis = _analyze_news_with_gemini(ticker_upper, news_items)
         if ai_analysis and isinstance(ai_analysis, dict):
-            stock_sent_map = ai_analysis.get("individual_stock_sentiment", {})
-            ticker_sent = stock_sent_map.get(
-                ticker_upper, ai_analysis.get("market_sentiment", "Neutral")
-            )
-            conf = int(round(float(ai_analysis.get("confidence", 0.7)) * 100))
-            flow = ai_analysis.get("foreign_fund_flow", "UNKNOWN")
-            implication = ai_analysis.get(
-                "trading_implication", "Neutral / wait and see"
-            )
-            summary = ai_analysis.get("summary", "")
+            ticker_sent = str(ai_analysis.get("sentiment", "Neutral")).strip()
+            conf = int(round(float(ai_analysis.get("confidence", 0.85)) * 100))
+            summary = str(ai_analysis.get("summary", "")).strip()
 
-            if str(ticker_sent).lower() == "positive":
-                badge = f"🟢 Positive (Conf: {conf}%)"
-            elif str(ticker_sent).lower() == "negative":
-                badge = f"🔴 Negative (Conf: {conf}%)"
+            if ticker_sent.lower() == "positive":
+                badge = f"🟢 Positive ({conf}%)"
+            elif ticker_sent.lower() == "negative":
+                badge = f"🔴 Negative ({conf}%)"
             else:
-                badge = f"⚪ Neutral (Conf: {conf}%)"
-
-            detail_parts = []
-            if flow and flow != "UNKNOWN":
-                detail_parts.append(f"Flow: {flow}")
-            if implication:
-                detail_parts.append(implication)
-            if summary:
-                detail_parts.append(summary)
+                badge = f"⚪ Neutral ({conf}%)"
 
             return {
                 "badge": badge,
                 "headline": top_headline,
-                "analysis": " | ".join(detail_parts),
+                "analysis": summary,
                 "raw_json": ai_analysis,
             }
 
