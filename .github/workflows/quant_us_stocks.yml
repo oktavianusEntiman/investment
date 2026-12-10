@@ -1,16 +1,16 @@
-name: AI Quant - Crypto & US Stocks
+name: AI Quant US Stocks Screener
 
 on:
-  workflow_dispatch:
   schedule:
-    - cron: '5 * * * *'   # Berjalan setiap jam pada menit ke-05
+    - cron: '10 * * * *'
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  run-quant:
+  run-us-stocks-screener:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -27,11 +27,11 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Run US & Crypto Quant Screener
+      - name: Run US Stocks Quant Screener
         env:
           TWELVEDATA_API_KEY: ${{ secrets.TWELVE_DATA_API_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
           GSHEET_ID: ${{ secrets.GSHEET_ID }}
-        run: python src/quant_us_crypto.py
+        run: python src/quant_us_stocks.py

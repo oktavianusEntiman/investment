@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 import json
 import os
 import socket
@@ -27,8 +27,6 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 GCP_SA_KEY = os.getenv("GCP_SA_KEY", "").strip()
 GSHEET_ID = os.getenv("GSHEET_ID", "").strip()
 
-# Watchlist Crypto & US Stocks
-CRYPTO_WATCHLIST = ["BTC/USD", "ETH/USD", "SOL/USD", "XRP/USD", "BNB/USD"]
 US_STOCKS_WATCHLIST = ["NVDA", "TSLA", "AMD", "AAPL", "MSFT"]
 
 TIMEFRAME = "1h"
@@ -106,10 +104,6 @@ def write_sheet_state(ws, key: str, value: str):
 # ==========================================
 # UTILITAS WAKTU, HARI LIBUR & JAM BURSA AS
 # ==========================================
-def get_wib_now() -> datetime:
-    return datetime.now(WIB)
-
-
 def _calculate_good_friday(year: int) -> str:
     """Menghitung tanggal Good Friday (libur resmi NYSE/NASDAQ yang tidak masuk federal holiday)."""
     a = year % 19
@@ -136,11 +130,10 @@ def get_us_market_holiday_name(now_et: datetime) -> str | None:
     date_str = now_et.strftime("%Y-%m-%d")
     year = now_et.year
 
-    # Good Friday selalu menjadi hari libur NYSE/NASDAQ
     if date_str == _calculate_good_friday(year):
         return "Good Friday (NYSE/NASDAQ Holiday)"
 
-    # Hari libur Federal AS yang pasar sahamnya TETAP BUKA (hanya pasar obligasi yang tutup)
+    # Hari libur Federal AS yang pasar sahamnya tetap buka (hanya obligasi tutup)
     bond_only_holidays = {"Columbus Day", "Veterans Day"}
 
     try:
@@ -158,31 +151,18 @@ def get_us_market_holiday_name(now_et: datetime) -> str | None:
     return None
 
 
-def get_us_market_status() -> tuple[bool, str, str]:
-    """
-    Mengecek status bursa saham AS (NYSE/NASDAQ) menggunakan waktu resmi New York (ET)
-    sehingga otomatis akurat baik saat Daylight Saving Time maupun Standard Time.
-    Mengembalikan: (is_open, reason, us_trading_date_str)
-    """
+def get_us_market_status() -> tuple[bool, str]:
+    """Mengecek apakah bursa saham AS (NYSE/NASDAQ) sedang buka."""
     now_et = datetime.now(US_EASTERN)
-    us_date_str = now_et.strftime("%Y-%m-%d")
     weekday = now_et.weekday()  # 0=Senin ... 5=Sabtu, 6=Minggu
 
     if weekday >= 5:
         hari = "Sabtu" if weekday == 5 else "Minggu"
-        return (
-            False,
-            f"Akhir Pekan di AS ({hari}, {now_et.strftime('%d %b %Y')} ET)",
-            us_date_str,
-        )
+        return False, f"Akhir Pekan di AS ({hari}, {now_et.strftime('%d %b %Y')} ET)"
 
     holiday_name = get_us_market_holiday_name(now_et)
     if holiday_name:
-        return (
-            False,
-            f"Hari Libur Bursa AS ({holiday_name})",
-            us_date_str,
-        )
+        return False, f"Hari Libur Bursa AS ({holiday_name})"
 
     current_minutes = now_et.hour * 60 + now_et.minute
     open_minutes = 9 * 60 + 30   # 09:30 ET
@@ -191,11 +171,25 @@ def get_us_market_status() -> tuple[bool, str, str]:
     if not (open_minutes <= current_minutes <= close_minutes):
         return (
             False,
-            f"Di luar jam bursa AS ({now_et.strftime('%H:%M')} ET | Reguler: 09:30–16:00 ET)",
-            us_date_str,
+            f"Di Luar Jam Bursa AS ({now_et.strftime('%H:%M')} ET | Reguler: 09:30–16:00 ET)",
         )
 
-    return True, "Bursa AS Aktif", us_date_str
+    return True, "Bursa AS Aktif"
+
+
+def build_closed_us_market_message(reason: str, today_wib_str: str) -> str:
+    now_str = datetime.now(WIB).strftime("%d %b %Y, %H:%M WIB")
+    return (
+        f"⏸️ *US Stocks Screener Dijeda (Hemat Kuota API)*\n"
+        f"• *Status:* {reason}\n"
+        f"• *Waktu Cek:* {now_str}\n"
+        f"ℹ️ _Jatah 1x scan di luar jam bursa untuk hari ini ({today_wib_str}) sudah terpakai._\n\n"
+        f"🕒 *Jam Operasional Bursa AS (NYSE/NASDAQ):*\n"
+        f"• *Senin – Jumat:* `09:30 – 16:00 ET`\n"
+        f"  - Daylight Saving (Mar–Nov): `20:30 – 03:00 WIB`\n"
+        f"  - Standard Time (Nov–Mar): `21:30 – 04:00 WIB`\n"
+        f"• *Sabtu, Minggu & Hari Libur Nasional AS:* Tutup"
+    )
 
 
 # ==========================================
@@ -212,10 +206,12 @@ def get_usd_to_idr() -> float:
             return float(rate)
     except Exception:
         pass
-    return 16200.0  # Fallback konservatif jika endpoint kurs tidak merespons
+    return 16200.0
 
 
-def fetch_twelvedata_ohlcv(symbol: str, interval: str = TIMEFRAME, outputsize: int = OUTPUT_SIZE):
+def fetch_twelvedata_ohlcv(
+    symbol: str, interval: str = TIMEFRAME, outputsize: int = OUTPUT_SIZE
+):
     """Menarik data candle dari Twelve Data dengan penanganan rate limit otomatis."""
     url = "https://api.twelvedata.com/time_series"
     params = {
@@ -230,7 +226,6 @@ def fetch_twelvedata_ohlcv(symbol: str, interval: str = TIMEFRAME, outputsize: i
         try:
             resp = requests.get(url, params=params, timeout=15).json()
 
-            # Cek jika terkena limit 8 kredit/menit
             msg = str(resp.get("message", ""))
             if resp.get("code") == 429 or "run out of API credits" in msg:
                 if attempt == 0:
@@ -249,11 +244,12 @@ def fetch_twelvedata_ohlcv(symbol: str, interval: str = TIMEFRAME, outputsize: i
             df["datetime"] = pd.to_datetime(df["datetime"])
             for col in ["open", "high", "low", "close"]:
                 df[col] = df[col].astype(float)
-            df["volume"] = pd.to_numeric(
-                df.get("volume", 0), errors="coerce"
-            ).fillna(0)
 
-            # Urutkan dari terlama ke terbaru dan buang candle terakhir yang belum close
+            if "volume" in df.columns:
+                df["volume"] = pd.to_numeric(df["volume"], errors="coerce").fillna(0)
+            else:
+                df["volume"] = 0.0
+
             df = df.sort_values("datetime").reset_index(drop=True)
             if len(df) > 2:
                 df = df.iloc[:-1].reset_index(drop=True)
@@ -276,27 +272,22 @@ def build_features(df: pd.DataFrame) -> pd.DataFrame:
     """Menghitung indikator teknikal sebagai fitur input LightGBM."""
     data = df.copy()
 
-    # Return & Momentum
     data["ret_1"] = data["close"].pct_change(1)
     data["ret_3"] = data["close"].pct_change(3)
     data["ret_6"] = data["close"].pct_change(6)
 
-    # Moving Averages & Rasio Harga
     data["ema_9"] = data["close"].ewm(span=9, adjust=False).mean()
     data["ema_21"] = data["close"].ewm(span=21, adjust=False).mean()
-    data["ema_50"] = data["close"].ewm(span=50, adjust=False).mean()
     data["dist_ema9"] = (data["close"] - data["ema_9"]) / data["ema_9"]
     data["dist_ema21"] = (data["close"] - data["ema_21"]) / data["ema_21"]
     data["ema_cross"] = (data["ema_9"] - data["ema_21"]) / data["ema_21"]
 
-    # RSI (14)
     delta = data["close"].diff()
     gain = delta.clip(lower=0).rolling(14).mean()
     loss = (-delta.clip(upper=0)).rolling(14).mean()
     rs = gain / (loss + 1e-9)
     data["rsi_14"] = 100 - (100 / (1 + rs))
 
-    # ATR (14) untuk manajemen risiko (SL & TP)
     high_low = data["high"] - data["low"]
     high_close = (data["high"] - data["close"].shift()).abs()
     low_close = (data["low"] - data["close"].shift()).abs()
@@ -328,17 +319,16 @@ def predict_signal(symbol: str, usd_idr: float) -> str:
         "atr_pct",
     ]
 
-    # Baris terakhir untuk prediksi real-time, baris sebelumnya untuk training
     latest_row = featured.iloc[[-1]][feature_cols]
     latest_close = float(featured.iloc[-1]["close"])
     latest_atr = float(featured.iloc[-1]["atr_14"])
+    latest_rsi = float(featured.iloc[-1]["rsi_14"])
+    latest_ema_cross = float(featured.iloc[-1]["ema_cross"]) * 100
+    latest_ret3 = float(featured.iloc[-1]["ret_3"]) * 100
 
     train_df = featured.iloc[:-3].dropna(subset=feature_cols + ["target"])
     if len(train_df) < 50:
         return f"*{symbol} ({TIMEFRAME})*\n- Skip/Error: Sampel training tidak mencukupi.\n"
-
-    X_train = train_df[feature_cols]
-    y_train = train_df["target"]
 
     model = lgb.LGBMClassifier(
         n_estimators=80,
@@ -348,23 +338,42 @@ def predict_signal(symbol: str, usd_idr: float) -> str:
         random_state=42,
         verbose=-1,
     )
-    model.fit(X_train, y_train)
+    model.fit(train_df[feature_cols], train_df["target"])
 
-    # Probabilitas kenaikan harga (kelas 1)
     prob_up = float(model.predict_proba(latest_row)[0][1]) * 100
     price_idr = latest_close * usd_idr
 
-    # Penentuan Arah & Manajemen Risiko Berbasis ATR
+    trend_note = (
+        "Bullish (EMA9 > EMA21)"
+        if latest_ema_cross > 0
+        else "Bearish (EMA9 < EMA21)"
+    )
+    if latest_rsi >= 70:
+        rsi_note = f"RSI {latest_rsi:.1f} (Overbought)"
+    elif latest_rsi <= 30:
+        rsi_note = f"RSI {latest_rsi:.1f} (Oversold)"
+    else:
+        rsi_note = f"RSI {latest_rsi:.1f} (Netral)"
+
     if prob_up >= 62.0:
         signal_label = "🟢 STRONG BUY (LONG)"
+        reason_note = (
+            f"Momentum naik kuat ({latest_ret3:+.2f}% 3h), tren {trend_note}, {rsi_note}."
+        )
         sl = latest_close - (1.2 * latest_atr)
         tp = latest_close + (2.0 * latest_atr)
     elif prob_up <= 38.0:
         signal_label = "🔴 STRONG SHORT"
+        reason_note = (
+            f"Tekanan turun dominan ({latest_ret3:+.2f}% 3h), tren {trend_note}, {rsi_note}."
+        )
         sl = latest_close + (1.2 * latest_atr)
         tp = latest_close - (2.0 * latest_atr)
     else:
         signal_label = "⚪ NEUTRAL / WAIT"
+        reason_note = (
+            f"Sinyal campuran/konsolidasi (3h: {latest_ret3:+.2f}%, {trend_note}, {rsi_note}) — keyakinan AI belum tembus ambang 62% / 38%."
+        )
         sl = None
         tp = None
 
@@ -372,6 +381,7 @@ def predict_signal(symbol: str, usd_idr: float) -> str:
         f"*{symbol} ({TIMEFRAME})*",
         f"- Harga: `${latest_close:,.2f}` (Rp{price_idr:,.0f})",
         f"- AI Prob (Up): `{prob_up:.2f}%` → *{signal_label}*",
+        f"- Alasan: _{reason_note}_",
     ]
 
     if sl is not None and tp is not None:
@@ -389,8 +399,7 @@ def predict_signal(symbol: str, usd_idr: float) -> str:
 # ==========================================
 def send_telegram(message: str):
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        print("Telegram credentials tidak ditemukan. Output konsol:")
-        print(message)
+        print("Telegram credentials tidak ditemukan. Output konsol:\n", message)
         return
 
     url = "https://" + f"api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
@@ -433,35 +442,11 @@ def main():
     ws = get_state_worksheet()
     state = read_sheet_state(ws)
 
-    now_wib_dt = get_wib_now()
+    now_wib_dt = datetime.now(WIB)
     now_wib = now_wib_dt.strftime("%d %b %Y %H:%M WIB")
     today_wib_str = now_wib_dt.strftime("%Y-%m-%d")
-    usd_idr = get_usd_to_idr()
 
-    # ------------------------------------------
-    # 1. SCAN CRYPTO (24/7)
-    # ------------------------------------------
-    crypto_results = []
-    for idx, coin in enumerate(CRYPTO_WATCHLIST):
-        print(f"Memproses Crypto: {coin}...")
-        crypto_results.append(predict_signal(coin, usd_idr))
-        if idx < len(CRYPTO_WATCHLIST) - 1:
-            time.sleep(API_SLEEP_SECONDS)
-
-    crypto_msg = (
-        f"🪙 *AI Quant Signal — CRYPTO*\n"
-        f"🕒 Waktu: {now_wib}\n"
-        f"💱 Kurs Acuan: $1 = Rp{usd_idr:,.0f}\n"
-        f"📋 Watchlist: {', '.join(CRYPTO_WATCHLIST)}\n\n"
-        + "\n".join(crypto_results)
-        + "\n⚠️ _Sinyal 1h (Model: LightGBM). Tutup posisi jika target tidak tersentuh dalam 3-4 jam._"
-    )
-    send_telegram(crypto_msg)
-
-    # ------------------------------------------
-    # 2. SCAN US STOCKS (Bursa AS Aktif / 1x Jatah After-Hours)
-    # ------------------------------------------
-    is_us_open, us_status_reason, _ = get_us_market_status()
+    is_us_open, us_status_reason = get_us_market_status()
     is_us_after_hours_trial = False
 
     if not is_us_open:
@@ -472,20 +457,12 @@ def main():
                 f"[Info] Bursa AS tutup ({us_status_reason}), menjalankan 1x jatah pengecekan hari ini..."
             )
         else:
-            print(f"Skip US Stocks: {us_status_reason} (Jatah 1x hari ini sudah terpakai)")
-            us_skip_msg = (
-                f"🇺🇸 *AI Quant Signal — US STOCKS (Dijeda)*\n"
-                f"🕒 Waktu: {now_wib}\n"
-                f"⏸️ *Status:* {us_status_reason}\n"
-                f"ℹ️ _Jatah 1x scan di luar jam bursa untuk hari ini ({today_wib_str}) sudah terpakai._\n\n"
-                f"🕒 *Jam Operasional Bursa AS (NYSE/NASDAQ):*\n"
-                f"• Reguler: `09:30 – 16:00 ET` (`20:30 – 03:00 WIB` saat DST / `21:30 – 04:00 WIB` saat Standard Time)"
-            )
-            send_telegram(us_skip_msg)
-            return
+            msg = build_closed_us_market_message(us_status_reason, today_wib_str)
+            print(msg)
+            send_telegram(msg)
+            raise SystemExit(0)
 
-    # Beri jeda transisi 9 detik sebelum masuk ke loop saham AS
-    time.sleep(API_SLEEP_SECONDS)
+    usd_idr = get_usd_to_idr()
 
     us_results = []
     for idx, stock in enumerate(US_STOCKS_WATCHLIST):
@@ -509,6 +486,7 @@ def main():
         + "\n".join(us_results)
         + "\n⚠️ _Sinyal 1h (Model: LightGBM). Tutup posisi jika target tidak tersentuh dalam 3-4 jam._"
     )
+    print(us_msg)
     send_telegram(us_msg)
 
 
