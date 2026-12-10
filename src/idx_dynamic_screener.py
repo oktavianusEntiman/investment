@@ -113,7 +113,7 @@ def get_state_worksheet():
             ws = sheet.worksheet("State")
         except gspread.WorksheetNotFound:
             ws = sheet.add_worksheet(title="State", rows=20, cols=3)
-            ws.update("A1:C1", [["Key", "Value", "Updated_At"]])
+            ws.update(range_name="A1:C1", values=[["Key", "Value", "Updated_At"]])
         return ws
     except Exception as e:
         print(f"[Warning] Gagal terhubung ke Google Sheets ({e})")
@@ -142,9 +142,9 @@ def write_sheet_state(ws, key: str, value: str):
         now_str = datetime.now(WIB).strftime("%Y-%m-%d %H:%M:%S WIB")
         cell = ws.find(key, in_column=1)
         if cell:
-            ws.update(f"B{cell.row}:C{cell.row}", [[value, now_str]])
+            ws.update(range_name=f"B{cell.row}:C{cell.row}", values=[[value, now_str]])
         else:
-            ws.append_row([key, value, now_str])
+            ws.append_row([key, value, now_str], value_input_option="USER_ENTERED")
     except Exception as e:
         print(f"[Warning] Gagal menulis '{key}' ke Sheet ({e})")
 
@@ -275,7 +275,9 @@ def get_dynamic_lq45_watchlist(
 
     if not force_refresh and cached_tickers and (now_ts - cached_ts) < (30 * 86400):
         try:
-            return json.loads(cached_tickers)
+            parsed = json.loads(cached_tickers)
+            if isinstance(parsed, list) and parsed:
+                return parsed
         except Exception:
             pass
 
