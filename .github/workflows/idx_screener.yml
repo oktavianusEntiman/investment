@@ -9,7 +9,7 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false   # Antrekan run baru tanpa membatalkan run yang sedang berjalan
+  cancel-in-progress: false
 
 jobs:
   run-idx-screener:
@@ -31,11 +31,10 @@ jobs:
 
       - name: Run IDX Screener
         env:
-            API_CO_ID_KEY: ${{ secrets.API_CO_ID_KEY }}
-            TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-            TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-            GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
-            GSHEET_ID: ${{ secrets.GSHEET_ID }}
-            GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          
+          API_CO_ID_KEY: ${{ secrets.API_CO_ID_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
+          GSHEET_ID: ${{ secrets.GSHEET_ID }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: python src/idx_dynamic_screener.py

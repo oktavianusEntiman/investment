@@ -7,7 +7,7 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false   # Antrekan run baru tanpa membatalkan run yang sedang berjalan
+  cancel-in-progress: false
 
 jobs:
   run-quant:

@@ -24,8 +24,8 @@ from urllib3.util.retry import Retry
 API_CO_ID_KEY = os.getenv("API_CO_ID_KEY")
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
-GCP_SA_KEY = os.getenv("GCP_SA_KEY")
-GSHEET_ID = os.getenv("GSHEET_ID")
+GCP_SA_KEY = os.getenv("GCP_SA_KEY", "").strip()
+GSHEET_ID = os.getenv("GSHEET_ID", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 
 BASE_URL = "https://" + "use.api.co.id/stock/idx"
