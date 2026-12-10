@@ -567,7 +567,10 @@ def _get_available_gemini_model() -> str:
     ]
 
     try:
-        list_url = f"https://generativelanguage.googleapis.com/v1beta/models?key={GEMINI_API_KEY}"
+        list_url = (
+            "https://generativelanguage.googleapis.com/v1beta/models?key="
+            + GEMINI_API_KEY
+        )
         resp = requests.get(list_url, timeout=10)
         if resp.status_code == 200:
             models = resp.json().get("models", [])
@@ -601,7 +604,12 @@ def _analyze_news_with_gemini(
         return None
 
     model_name = _get_available_gemini_model()
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
+    url = (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        + model_name
+        + ":generateContent?key="
+        + GEMINI_API_KEY
+    )
 
     news_list_str = "\n".join([
         f"- [{item['pub_date']}] {item['title']} (Sumber: {item['source']})"
@@ -714,7 +722,11 @@ def get_news_sentiment(ticker: str) -> dict:
     """Mengambil 5 berita terbaru emiten & menganalisisnya via Gemini AI (dengan fallback rule-based)."""
     ticker_upper = ticker.upper()
     query = urllib.parse.quote(f"{ticker_upper} saham")
-    google_rss = f"[https://news.google.com/rss/search?q=](https://news.google.com/rss/search?q=){query}&hl=id&gl=ID&ceid=ID:id"
+    google_rss = (
+        "https://news.google.com/rss/search?q="
+        + query
+        + "&hl=id&gl=ID&ceid=ID:id"
+    )
 
     default_result = {
         "badge": "⚪ Neutral (Berita Tidak Tersedia)",
