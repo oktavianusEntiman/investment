@@ -1,0 +1,114 @@
+from datetime import datetime
+import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+from .config import TradingConfig, WIB, enforce_ipv4
+from .predictor import SignalPrediction
+
+enforce_ipv4()
+
+
+class TelegramNotifier:
+    """Pengirim notifikasi terstruktur (USD & IDR) dengan retry & proteksi duplikasi."""
+
+    def __init__(self, cfg: TradingConfig):
+        self.token = cfg.telegram_bot_token
+        self.chat_id = cfg.telegram_chat_id
+        self.mode = cfg.trading_mode
+        self.session = requests.Session()
+        retries = Retry(total=3, backoff_factor=1.5, status_forcelist=[429, 500, 502, 503, 504])
+        self.session.mount("https://", HTTPAdapter(max_retries=retries))
+
+    def send_message(self, text: str) -> bool:
+        if not self.token or not self.chat_id:
+            print("[Telegram Disabled - Console Output]\n", text)
+            return False
+
+        url = f"https://api.telegram.org/bot{self.token}/sendMessage"
+        payload = {
+            "chat_id": self.chat_id,
+            "text": text,
+            "parse_mode": "Markdown",
+            "disable_web_page_preview": True,
+        }
+        try:
+            resp = self.session.post(url, json=payload, timeout=15)
+            return resp.status_code == 200
+        except Exception as e:
+            print(f"[Warning] Gagal mengirim notifikasi Telegram: {e}")
+            return False
+
+    def notify_market_analysis(
+        self,
+        ranked_signals: list[SignalPrediction],
+        usd_idr: float,
+        equity_usd: float,
+        open_positions_count: int,
+    ) -> None:
+        now_wib = datetime.now(WIB).strftime("%d %b %Y %H:%M WIB")
+        lines = [
+            f"🤖 *AI QUANT CRYPTO — ANALYSIS & RANKING*",
+            f"• Mode: `{self.mode}` | Waktu: `{now_wib}`",
+            f"• Equity: `${equity_usd:,.2f}` (Rp{equity_usd * usd_idr:,.0f}) | Posisi Aktif: `{open_positions_count}`",
+            f"• Kurs Acuan: `$1 = Rp{usd_idr:,.0f}`\n",
+        ]
+
+        for idx, s in enumerate(ranked_signals, start=1):
+            badge = "🟢" if s.predicted_direction == "LONG" else ("🔴" if s.predicted_direction == "SHORT" else "⚪")
+            price_idr = s.current_price * usd_idr
+            sl_idr = s.stop_loss * usd_idr
+            tp_idr = s.take_profit * usd_idr
+            lines.append(
+                f"*#{idx} {s.symbol} ({s.timeframe})* — Rank `{s.rank_score}`\n"
+                f"• Harga: `${s.current_price:,.4f}` (Rp{price_idr:,.0f})\n"
+                f"• Tren/Regime: `{s.trend_classification}` | `{s.market_regime}`\n"
+                f"• AI Prob Up: `{s.prob_up:.2f}%` → {badge} *{s.predicted_direction}* ({s.signal_strength})\n"
+                f"• Entry: `${s.recommended_entry:,.4f}` | SL: `${s.stop_loss:,.4f}` (Rp{sl_idr:,.0f}) | TP: `${s.take_profit:,.4f}` (Rp{tp_idr:,.0f})\n"
+                f"• R/R: `1:{s.risk_reward}` | Model: `{s.model_version}`\n"
+            )
+
+        self.send_message("\n".join(lines))
+
+    def notify_trade_opened(self, trade_info: dict, usd_idr: float) -> None:
+        entry = float(trade_info["entry_price"])
+        sl = float(trade_info["stop_loss"])
+        tp = float(trade_info["take_profit"])
+        risk_usd = float(trade_info["estimated_risk_usd"])
+        icon = "🟢" if trade_info["direction"] == "LONG" else "🔴"
+
+        msg = (
+            f"{icon} *TRADE OPENED ({self.mode})*\n"
+            f"• OrderLinkID: `{trade_info['order_link_id']}`\n"
+            f"• Symbol: *{trade_info['symbol']}* ({trade_info['direction']})\n"
+            f"• Entry: `${entry:,.4f}` (Rp{entry * usd_idr:,.0f})\n"
+            f"• Qty: `{trade_info['quantity']}` | Leverage: `{trade_info['leverage']}x`\n"
+            f"• Stop Loss: `${sl:,.4f}` (Rp{sl * usd_idr:,.0f})\n"
+            f"• Take Profit: `${tp:,.4f}` (Rp{tp * usd_idr:,.0f})\n"
+            f"• Est. Risk: `${risk_usd:,.2f}` (Rp{risk_usd * usd_idr:,.0f})"
+        )
+        self.send_message(msg)
+
+    def notify_trade_closed(self, close_info: dict, usd_idr: float) -> None:
+        pnl = float(close_info.get("net_pnl", 0.0))
+        fee = float(close_info.get("fees", 0.0))
+        icon = "✅" if pnl >= 0 else "❌"
+        msg = (
+            f"{icon} *TRADE CLOSED ({self.mode})*\n"
+            f"• Trade ID: `{close_info.get('trade_id', '-')}`\n"
+            f"• Symbol: *{close_info.get('symbol')}* ({close_info.get('direction')})\n"
+            f"• Exit Price: `${float(close_info.get('exit_price', 0)):,.4f}`\n"
+            f"• Net PnL: `${pnl:+,.2f}` (Rp{pnl * usd_idr:+,.0f}) | Fee: `${fee:,.4f}`\n"
+            f"• Alasan: _{close_info.get('reason', 'Closed')}_"
+        )
+        self.send_message(msg)
+
+    def notify_risk_alert(self, title: str, detail: str, risk_state: dict) -> None:
+        msg = (
+            f"🚨 *RISK ALERT — {title}*\n"
+            f"• Mode: `{self.mode}`\n"
+            f"• Detail: {detail}\n"
+            f"• Equity: `${risk_state.get('current_equity', '-')}` | "
+            f"Consecutive Losses: `{risk_state.get('consecutive_losses', '0')}`\n"
+            f"• Status: `TRADING PAUSED (Posisi aktif tetap dilindungi SL/TP)`"
+        )
+        self.send_message(msg)

@@ -2,11 +2,7 @@ name: IDX Dynamic Screener
 
 on:
   workflow_dispatch:
-  schedule:
-    - cron: '35 2 * * 1-5'    # 09:35 WIB (Pantauan awal Sesi I)
-    - cron: '40 8 * * 1-5'    # 15:40 WIB (Jelang penutupan Sesi II)
-    - cron: '30 9 * * 1-5'    # 16:30 WIB (Post-Market / data harian matang)
-
+  
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false

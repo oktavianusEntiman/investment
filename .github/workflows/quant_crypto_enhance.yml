@@ -1,0 +1,40 @@
+name: AI Quant Crypto Trading (Bybit Demo)
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: ai-quant-crypto-execution
+  cancel-in-progress: false  # Mencegah concurrent order execution tanpa memutus transaksi berjalan
+
+jobs:
+  trade-and-analyze:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install Dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run Safety & Risk Unit Tests
+        run: python -m unittest discover -s tests -p "test_*.py"
+
+      - name: Run AI Quant Crypto System
+        env:
+          TRADING_MODE: BYBIT_DEMO
+          ENABLE_LIVE_TRADING: "false"
+          BYBIT_DEMO_API_KEY: ${{ secrets.BYBIT_DEMO_API_KEY }}
+          BYBIT_DEMO_API_SECRET: ${{ secrets.BYBIT_DEMO_API_SECRET }}
+          GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
+          GSHEET_ID: ${{ secrets.GSHEET_ID }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python src/quant_crypto_enhance.py

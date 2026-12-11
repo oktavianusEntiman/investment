@@ -1,0 +1,154 @@
+from datetime import datetime
+import json
+from google.oauth2.service_account import Credentials
+import gspread
+from .config import UTC, WIB
+
+WORKSHEET_SCHEMAS: dict[str, list[str]] = {
+    "CONFIG": ["Key", "Value", "Description", "Updated_At_UTC"],
+    "MARKET_DATA": [
+        "Timestamp_UTC", "Symbol", "Timeframe", "Open", "High", "Low", "Close",
+        "Volume", "EMA_9", "EMA_21", "RSI_14", "MACD", "ATR_14", "BB_Width",
+        "Volatility_Pct", "Trend_Class", "Market_Regime"
+    ],
+    "SIGNAL_HISTORY": [
+        "Signal_ID", "Timestamp_UTC", "Symbol", "Timeframe", "Current_Price",
+        "AI_Prob_Up", "AI_Prob_Down", "Predicted_Direction", "Signal_Strength",
+        "Confidence", "Entry_Price", "Stop_Loss", "Take_Profit", "Risk_Reward",
+        "Rank_Score", "Model_Version", "Executed_Status"
+    ],
+    "ORDER_HISTORY": [
+        "Order_ID", "Order_Link_ID", "Signal_ID", "Symbol", "Side", "Order_Type",
+        "Quantity", "Price", "Stop_Loss", "Take_Profit", "Status", "Timestamp_UTC"
+    ],
+    "TRADE_HISTORY": [
+        "Trade_ID", "Order_Link_ID", "Symbol", "Direction", "Entry_Price",
+        "Exit_Price", "Quantity", "Leverage", "Stop_Loss", "Take_Profit",
+        "Fees", "Gross_PnL", "Net_PnL", "Holding_Duration_Min", "Closing_Reason",
+        "Opened_At_UTC", "Closed_At_UTC"
+    ],
+    "POSITION_HISTORY": [
+        "Snapshot_ID", "Timestamp_UTC", "Symbol", "Direction", "Status",
+        "Entry_Price", "Mark_Price", "Quantity", "Unrealized_PnL",
+        "Realized_PnL", "Leverage", "Stop_Loss", "Take_Profit", "Protected"
+    ],
+    "DAILY_PERFORMANCE": [
+        "Date_UTC", "Starting_Equity", "Ending_Equity", "Daily_PnL",
+        "Daily_PnL_Pct", "Total_Trades", "Win_Rate", "Profit_Factor",
+        "Avg_Win", "Avg_Loss", "Max_Drawdown_Pct"
+    ],
+    "RISK_STATE": ["Key", "Value", "Updated_At_UTC"],
+    "SIGNAL_OUTCOME": [
+        "Signal_ID", "Symbol", "Timestamp_UTC", "Predicted_Direction",
+        "Entry_Price", "Actual_Price_Horizon", "Actual_Direction",
+        "TP_Reached", "SL_Reached", "Prediction_Correct", "Outcome_Label"
+    ],
+    "AI_PERFORMANCE": [
+        "Eval_Timestamp_UTC", "Model_Version", "Sample_Count", "Accuracy",
+        "Precision", "Recall", "F1_Score", "Brier_Score", "Win_Rate",
+        "Profit_Factor", "Expectancy"
+    ],
+    "MODEL_REGISTRY": [
+        "Model_ID", "Model_Version", "Training_Date_UTC", "Dataset_Period",
+        "Num_Samples", "Validation_Metrics_JSON", "Hyperparameters_JSON",
+        "Model_Status"
+    ],
+    "LEARNING_LOG": [
+        "Execution_ID", "Timestamp_UTC", "Dataset_Size", "Evaluation_Summary",
+        "Action", "Reason"
+    ],
+    "SYSTEM_LOG": [
+        "Execution_ID", "Timestamp_UTC", "Workflow_Status", "Component",
+        "Level", "Message"
+    ],
+}
+
+
+class SheetsStorage:
+    """Manajemen penyimpanan terpusat Google Sheets dengan proteksi quota & duplikasi."""
+
+    def __init__(self, gcp_sa_key: str, gsheet_id: str):
+        if not gcp_sa_key or not gsheet_id:
+            raise ValueError("GCP_SA_KEY dan GSHEET_ID wajib tersedia untuk persistensi state.")
+
+        creds_dict = json.loads(gcp_sa_key)
+        scopes = ["https://www.googleapis.com/auth/spreadsheets"]
+        creds = Credentials.from_service_account_info(creds_dict, scopes=scopes)
+        self.client = gspread.authorize(creds)
+        self.spreadsheet = self.client.open_by_key(gsheet_id)
+        self._ws_cache: dict[str, gspread.Worksheet] = {}
+
+    def ensure_all_worksheets(self) -> None:
+        """Memastikan seluruh 13 tab (12 trading/AI + State) tersedia dengan header baku."""
+        existing = {ws.title: ws for ws in self.spreadsheet.worksheets()}
+        self._ws_cache.update(existing)
+
+        for title, headers in WORKSHEET_SCHEMAS.items():
+            if title not in self._ws_cache:
+                ws = self.spreadsheet.add_worksheet(title=title, rows=500, cols=len(headers))
+                ws.update(range_name="A1", values=[headers])
+                self._ws_cache[title] = ws
+
+    def get_ws(self, title: str) -> gspread.Worksheet:
+        if title not in self._ws_cache:
+            self._ws_cache[title] = self.spreadsheet.worksheet(title)
+        return self._ws_cache[title]
+
+    def read_key_value_sheet(self, title: str) -> dict[str, str]:
+        """Membaca worksheet bertipe Key-Value seperti RISK_STATE atau CONFIG."""
+        ws = self.get_ws(title)
+        records = ws.get_all_records()
+        return {str(r["Key"]): str(r["Value"]) for r in records if r.get("Key")}
+
+    def upsert_key_values(self, title: str, updates: dict[str, str]) -> None:
+        """Batch upsert untuk meminimalkan jumlah API write calls."""
+        if not updates:
+            return
+        ws = self.get_ws(title)
+        now_utc = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+        existing_keys = ws.col_values(1)  # Termasuk header di indeks 0
+
+        batch_data = []
+        new_rows = []
+        for k, v in updates.items():
+            if k in existing_keys:
+                row_idx = existing_keys.index(k) + 1
+                batch_data.append({"range": f"B{row_idx}:C{row_idx}", "values": [[str(v), now_utc]]})
+            else:
+                new_rows.append([str(k), str(v), now_utc])
+
+        if batch_data:
+            ws.batch_update(batch_data, value_input_option="USER_ENTERED")
+        if new_rows:
+            ws.append_rows(new_rows, value_input_option="USER_ENTERED")
+
+    def append_unique_rows(self, title: str, rows: list[list], id_col_index: int = 0) -> int:
+        """Menambahkan banyak baris sekaligus sambil mencegah duplikasi berdasarkan kolom ID."""
+        if not rows:
+            return 0
+        ws = self.get_ws(title)
+        existing_ids = set(ws.col_values(id_col_index + 1)[1:])
+        filtered = [r for r in rows if str(r[id_col_index]) not in existing_ids]
+        if filtered:
+            ws.append_rows(filtered, value_input_option="USER_ENTERED")
+        return len(filtered)
+
+    def read_recent_records(self, title: str, limit: int = 200) -> list[dict]:
+        """Mengambil N baris terakhir tanpa membaca seluruh sheet jika berukuran besar."""
+        ws = self.get_ws(title)
+        all_values = ws.get_all_values()
+        if len(all_values) <= 1:
+            return []
+        headers = all_values[0]
+        data_rows = all_values[1:][-limit:]
+        return [dict(zip(headers, row)) for row in data_rows]
+
+    def log_system_event(
+        self, execution_id: str, status: str, component: str, level: str, message: str
+    ) -> None:
+        now_utc = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+        ws = self.get_ws("SYSTEM_LOG")
+        ws.append_row(
+            [execution_id, now_utc, status, component, level, message[:500]],
+            value_input_option="USER_ENTERED",
+        )

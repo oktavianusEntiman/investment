@@ -1,0 +1,117 @@
+from dataclasses import dataclass, field
+import os
+import socket
+import urllib3.util.connection as urllib3_cn
+from zoneinfo import ZoneInfo
+
+# Paksa IPv4 untuk mencegah ConnectionResetError di GitHub Actions
+def enforce_ipv4():
+    urllib3_cn.allowed_gai_family = lambda: socket.AF_INET
+
+enforce_ipv4()
+
+WIB = ZoneInfo("Asia/Jakarta")
+UTC = ZoneInfo("UTC")
+
+
+class LiveTradingGuardError(RuntimeError):
+    """Dilemparkan jika ada upaya menyentuh endpoint Live tanpa izin eksplisit."""
+
+
+@dataclass(frozen=True)
+class TradingConfig:
+    # Mode & Safety Guards
+    trading_mode: str = field(
+        default_factory=lambda: os.getenv("TRADING_MODE", "BYBIT_DEMO").strip().upper()
+    )
+    enable_live_trading: bool = field(
+        default_factory=lambda: os.getenv("ENABLE_LIVE_TRADING", "false").strip().lower() == "true"
+    )
+    live_explicit_approval: str = field(
+        default_factory=lambda: os.getenv("LIVE_EXPLICIT_APPROVAL", "").strip()
+    )
+
+    # Bybit Endpoints (Terisolasi)
+    bybit_demo_url: str = "https://api-demo.bybit.com"
+    bybit_live_url: str = "https://api.bybit.com"
+
+    # Bybit Credentials (Terisolasi)
+    bybit_demo_api_key: str = field(
+        default_factory=lambda: os.getenv("BYBIT_DEMO_API_KEY", "").strip()
+    )
+    bybit_demo_api_secret: str = field(
+        default_factory=lambda: os.getenv("BYBIT_DEMO_API_SECRET", "").strip()
+    )
+    bybit_live_api_key: str = field(
+        default_factory=lambda: os.getenv("BYBIT_LIVE_API_KEY", "").strip()
+    )
+    bybit_live_api_secret: str = field(
+        default_factory=lambda: os.getenv("BYBIT_LIVE_API_SECRET", "").strip()
+    )
+
+    # Google Sheets & Telegram
+    gcp_sa_key: str = field(default_factory=lambda: os.getenv("GCP_SA_KEY", "").strip())
+    gsheet_id: str = field(default_factory=lambda: os.getenv("GSHEET_ID", "").strip())
+    telegram_bot_token: str = field(
+        default_factory=lambda: os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    )
+    telegram_chat_id: str = field(
+        default_factory=lambda: os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    )
+
+    # Watchlist & Timeframe (USDT Perpetual Bybit)
+    watchlist: tuple[str, ...] = ("BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "BNBUSDT")
+    primary_timeframe: str = "60"      # 1h dalam format Bybit V5
+    confirm_timeframe: str = "240"     # 4h dalam format Bybit V5
+    kline_limit: int = 300             # Candle historis untuk fitur & inference
+
+    # Threshold AI Awal
+    long_prob_threshold: float = 62.0
+    short_prob_threshold: float = 38.0
+
+    # Risk Management Parameters (Awal Simulasi)
+    initial_capital: float = 1000.0
+    risk_per_trade_pct: float = 0.5          # 0.5% per trade
+    max_daily_loss_pct: float = 2.0          # 2.0% batas rugi harian
+    max_total_drawdown_pct: float = 10.0     # 10.0% circuit breaker drawdown
+    default_leverage: int = 1
+    max_leverage: int = 2
+    max_open_positions: int = 3
+    max_position_per_symbol: int = 1
+    min_risk_reward_ratio: float = 1.5
+    max_holding_time_hours: int = 4
+    max_consecutive_losses: int = 3
+    estimated_fee_rate: float = 0.00055      # 0.055% taker fee Bybit
+    estimated_slippage_rate: float = 0.0005  # 0.05% buffer slippage
+
+    def validate_environment(self) -> tuple[str, str, str]:
+        """
+        Memvalidasi isolasi environment dan mengembalikan (base_url, api_key, api_secret).
+        Menolak keras segala akses Live kecuali diaktifkan secara eksplisit.
+        """
+        if self.trading_mode == "BYBIT_DEMO":
+            if not self.bybit_demo_api_key or not self.bybit_demo_api_secret:
+                raise ValueError("BYBIT_DEMO_API_KEY atau BYBIT_DEMO_API_SECRET belum diatur.")
+            return self.bybit_demo_url, self.bybit_demo_api_key, self.bybit_demo_api_secret
+
+        if self.trading_mode == "BYBIT_LIVE":
+            if not self.enable_live_trading:
+                raise LiveTradingGuardError(
+                    "SAFETY GUARD: TRADING_MODE=BYBIT_LIVE ditolak karena ENABLE_LIVE_TRADING=false."
+                )
+            if self.live_explicit_approval != "I_APPROVE_LIVE_TRADING":
+                raise LiveTradingGuardError(
+                    "SAFETY GUARD: LIVE_EXPLICIT_APPROVAL belum disetujui secara eksplisit."
+                )
+            if not self.bybit_live_api_key or not self.bybit_live_api_secret:
+                raise ValueError("BYBIT_LIVE_API_KEY atau BYBIT_LIVE_API_SECRET belum diatur.")
+            if (
+                self.bybit_live_api_key == self.bybit_demo_api_key
+                or self.bybit_live_api_secret == self.bybit_demo_api_secret
+            ):
+                raise LiveTradingGuardError(
+                    "SAFETY GUARD: Credential Live dan Demo terdeteksi identik!"
+                )
+            return self.bybit_live_url, self.bybit_live_api_key, self.bybit_live_api_secret
+
+        raise ValueError(f"TRADING_MODE tidak valid: {self.trading_mode}")
