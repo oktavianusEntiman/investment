@@ -32,7 +32,7 @@ class TradingConfig:
     )
 
     # Bybit Endpoints (Terisolasi)
-    bybit_demo_url: str = "https://api-demo.bybit.com"
+    bybit_demo_url: str = os.getenv("BYBIT_DEMO_URL", "https://api-demo.bybit.com").rstrip("/")
     bybit_live_url: str = "https://api.bybit.com"
 
     # Bybit Credentials (Terisolasi)

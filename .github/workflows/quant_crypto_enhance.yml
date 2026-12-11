@@ -37,4 +37,5 @@ jobs:
           GSHEET_ID: ${{ secrets.GSHEET_ID }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          BYBIT_DEMO_URL: ${{ secrets.BYBIT_DEMO_URL }}
         run: python src/quant_crypto_enhance.py
