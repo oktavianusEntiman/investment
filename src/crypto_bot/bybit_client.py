@@ -93,13 +93,19 @@ class BybitV5Client:
     # --- ACCOUNT & INSTRUMENT INFO ---
     def get_usdt_wallet_balance(self) -> dict[str, float]:
         res = self._request("GET", "/v5/account/wallet-balance", {"accountType": "UNIFIED", "coin": "USDT"})
-        coins = res.get("list", [{}])[0].get("coin", [])
-        for c in coins:
+        account = res.get("list", [{}])[0]
+        total_avail = float(account.get("totalAvailableBalance") or 0.0)
+
+        for c in account.get("coin", []):
             if c.get("coin") == "USDT":
+                equity = float(c.get("equity") or 0.0)
+                wallet_bal = float(c.get("walletBalance") or 0.0)
+                avail_coin = float(c.get("availableToWithdraw") or 0.0)
+                effective_margin = total_avail or avail_coin or wallet_bal or equity
                 return {
-                    "equity": float(c.get("equity") or 0.0),
-                    "wallet_balance": float(c.get("walletBalance") or 0.0),
-                    "available_to_withdraw": float(c.get("availableToWithdraw") or 0.0),
+                    "equity": equity,
+                    "wallet_balance": wallet_bal,
+                    "available_to_withdraw": effective_margin,
                     "unrealized_pnl": float(c.get("unrealisedPnl") or 0.0),
                 }
         return {"equity": 0.0, "wallet_balance": 0.0, "available_to_withdraw": 0.0, "unrealized_pnl": 0.0}

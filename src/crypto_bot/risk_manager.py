@@ -121,6 +121,8 @@ class RiskManager:
 
         equity = wallet.get("equity", 0.0)
         available_margin = wallet.get("available_to_withdraw", 0.0)
+        if available_margin <= 0:
+            available_margin = wallet.get("wallet_balance", equity)
         if equity <= 0 or available_margin <= 5.0:
             return RiskApproval(False, "Equity atau available margin tidak mencukupi.")
 
