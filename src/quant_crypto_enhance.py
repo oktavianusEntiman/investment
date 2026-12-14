@@ -102,6 +102,32 @@ def sync_closed_trades(
     return risk_state
 
 
+def _build_position_rows(positions: list[dict], execution_id: str, suffix: str = "") -> list[list]:
+    ts_now = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+    rows = []
+    for p in positions:
+        sym = p.get("symbol", "")
+        sl_val = float(p.get("stopLoss") or 0.0)
+        tp_val = float(p.get("takeProfit") or 0.0)
+        rows.append([
+            f"POS-{execution_id}-{sym}{suffix}",
+            ts_now,
+            sym,
+            "LONG" if p.get("side") == "Buy" else "SHORT",
+            "OPEN",
+            p.get("avgPrice", 0),
+            p.get("markPrice", 0),
+            p.get("size", 0),
+            p.get("unrealisedPnl", 0),
+            p.get("curRealisedPnl", 0),
+            p.get("leverage", 1),
+            sl_val,
+            tp_val,
+            str(sl_val > 0 and tp_val > 0),
+        ])
+    return rows
+
+
 def main() -> None:
     execution_id = f"EXEC-{datetime.now(UTC).strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
     cfg = TradingConfig()
@@ -122,29 +148,12 @@ def main() -> None:
 
         # 3. Rekonsiliasi Posisi Aktif & Time-Based Exit (4 Jam)
         exec_engine = ExecutionEngine(cfg, client, storage)
-        open_positions, unprotected_symbols, time_exits = exec_engine.reconcile_positions_and_time_exits()
-
-        # Catat snapshot posisi ke POSITION_HISTORY
-        pos_rows = []
-        for p in open_positions:
-            sym = p.get("symbol", "")
-            pos_rows.append([
-                f"POS-{execution_id}-{sym}",
-                now_utc.strftime("%Y-%m-%d %H:%M:%S UTC"),
-                sym,
-                "LONG" if p.get("side") == "Buy" else "SHORT",
-                "OPEN",
-                p.get("avgPrice", 0),
-                p.get("markPrice", 0),
-                p.get("size", 0),
-                p.get("unrealisedPnl", 0),
-                p.get("curRealisedPnl", 0),
-                p.get("leverage", 1),
-                p.get("stopLoss", 0),
-                p.get("takeProfit", 0),
-                str(sym not in unprotected_symbols),
-            ])
-        storage.append_unique_rows("POSITION_HISTORY", pos_rows, id_col_index=0)
+        open_positions, unprotected_symbols, _ = exec_engine.reconcile_positions_and_time_exits()
+        storage.append_unique_rows(
+            "POSITION_HISTORY",
+            _build_position_rows(open_positions, execution_id),
+            id_col_index=0,
+        )
 
         # 4. Sinkronisasi Wallet, Risk State & Closed Trades
         wallet = client.get_usdt_wallet_balance()
@@ -245,8 +254,15 @@ def main() -> None:
                     exec_res = exec_engine.execute_signal(sig, approval)
                     exec_status = exec_res["status"]
                     if exec_res.get("executed"):
+                        processed_ids.add(sig.signal_id)
                         notifier.notify_trade_opened(exec_res, usd_idr)
                         open_positions = client.get_open_positions()
+                        wallet = client.get_usdt_wallet_balance()
+                        storage.append_unique_rows(
+                            "POSITION_HISTORY",
+                            _build_position_rows(open_positions, execution_id, suffix="-POST"),
+                            id_col_index=0,
+                        )
                 else:
                     exec_status = f"REJECTED_RISK: {approval.reason}"
             elif cb_tripped and sig.predicted_direction in ("LONG", "SHORT"):

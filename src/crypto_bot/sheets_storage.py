@@ -118,9 +118,9 @@ class SheetsStorage:
                 new_rows.append([str(k), str(v), now_utc])
 
         if batch_data:
-            ws.batch_update(batch_data, value_input_option="USER_ENTERED")
+            ws.batch_update(batch_data, value_input_option="RAW")
         if new_rows:
-            ws.append_rows(new_rows, value_input_option="USER_ENTERED")
+            ws.append_rows(new_rows, value_input_option="RAW")
 
     def append_unique_rows(self, title: str, rows: list[list], id_col_index: int = 0) -> int:
         """Menambahkan banyak baris sekaligus sambil mencegah duplikasi berdasarkan kolom ID."""
@@ -130,7 +130,7 @@ class SheetsStorage:
         existing_ids = set(ws.col_values(id_col_index + 1)[1:])
         filtered = [r for r in rows if str(r[id_col_index]) not in existing_ids]
         if filtered:
-            ws.append_rows(filtered, value_input_option="USER_ENTERED")
+            ws.append_rows(filtered, value_input_option="RAW")
         return len(filtered)
 
     def read_recent_records(self, title: str, limit: int = 200) -> list[dict]:
@@ -150,5 +150,5 @@ class SheetsStorage:
         ws = self.get_ws("SYSTEM_LOG")
         ws.append_row(
             [execution_id, now_utc, status, component, level, message[:500]],
-            value_input_option="USER_ENTERED",
+            value_input_option="RAW",
         )
