@@ -94,12 +94,13 @@ class BybitV5Client:
     def get_usdt_wallet_balance(self) -> dict[str, float]:
         res = self._request("GET", "/v5/account/wallet-balance", {"accountType": "UNIFIED", "coin": "USDT"})
         account = res.get("list", [{}])[0]
+        total_equity = float(account.get("totalEquity") or 0.0)
         total_avail = float(account.get("totalAvailableBalance") or 0.0)
 
         for c in account.get("coin", []):
             if c.get("coin") == "USDT":
-                equity = float(c.get("equity") or 0.0)
-                wallet_bal = float(c.get("walletBalance") or 0.0)
+                equity = float(c.get("equity") or total_equity)
+                wallet_bal = float(c.get("walletBalance") or equity)
                 avail_coin = float(c.get("availableToWithdraw") or 0.0)
                 effective_margin = total_avail or avail_coin or wallet_bal or equity
                 return {
@@ -108,7 +109,12 @@ class BybitV5Client:
                     "available_to_withdraw": effective_margin,
                     "unrealized_pnl": float(c.get("unrealisedPnl") or 0.0),
                 }
-        return {"equity": 0.0, "wallet_balance": 0.0, "available_to_withdraw": 0.0, "unrealized_pnl": 0.0}
+        return {
+            "equity": total_equity,
+            "wallet_balance": total_equity,
+            "available_to_withdraw": total_avail or total_equity,
+            "unrealized_pnl": 0.0,
+        }
 
     def get_instrument_rules(self, symbol: str) -> dict[str, float]:
         res = self._request("GET", "/v5/market/instruments-info", {"category": "linear", "symbol": symbol})
