@@ -27,6 +27,7 @@ jobs:
         env:
           TRADING_MODE: BYBIT_DEMO
           ENABLE_LIVE_TRADING: "false"
+          BYBIT_DEMO_URL: ${{ secrets.BYBIT_DEMO_URL }}
           BYBIT_DEMO_API_KEY: ${{ secrets.BYBIT_DEMO_API_KEY }}
           BYBIT_DEMO_API_SECRET: ${{ secrets.BYBIT_DEMO_API_SECRET }}
           GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}

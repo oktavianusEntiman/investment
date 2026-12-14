@@ -113,7 +113,7 @@ class LearningEngine:
         """
         frames: list[pd.DataFrame] = []
         for sym in self.cfg.watchlist:
-            df_1h, _ = fetch_bybit_perpetual_klines(base_url, sym, interval="60", limit=1000)
+            df_1h, _ = fetch_bybit_perpetual_klines(base_url, sym, interval="60", limit=999)
             df_4h, _ = fetch_bybit_perpetual_klines(base_url, sym, interval="240", limit=400)
             if df_1h is not None and len(df_1h) >= 200:
                 feat = compute_technical_features(df_1h, df_4h)
