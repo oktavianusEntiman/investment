@@ -12,6 +12,18 @@ from .predictor import FEATURE_COLUMNS
 from .sheets_storage import SheetsStorage
 
 
+def _parse_float(val, default: float = 0.0) -> float:
+    if val is None or val == "":
+        return default
+    if isinstance(val, (int, float)):
+        return float(val)
+    cleaned = str(val).strip().replace(",", ".")
+    try:
+        return float(cleaned)
+    except ValueError:
+        return default
+
+
 class LearningEngine:
     """
     Mesin evaluasi outcome sinyal & retraining LightGBM tervalidasi:
@@ -70,12 +82,12 @@ class LearningEngine:
             if len(future_bars) < 3:
                 continue
 
-            entry = float(sig.get("Entry_Price", 0))
-            sl = float(sig.get("Stop_Loss", 0))
-            tp = float(sig.get("Take_Profit", 0))
-            actual_exit = float(future_bars.iloc[-1]["close"])
-            max_high = float(future_bars["high"].max())
-            min_low = float(future_bars["low"].min())
+            entry = _parse_float(sig.get("Entry_Price"), 0.0)
+            sl = _parse_float(sig.get("Stop_Loss"), 0.0)
+            tp = _parse_float(sig.get("Take_Profit"), 0.0)
+            actual_exit = _parse_float(future_bars.iloc[-1]["close"])
+            max_high = _parse_float(future_bars["high"].max())
+            min_low = _parse_float(future_bars["low"].min())
 
             if direction == "LONG":
                 tp_hit = max_high >= tp
