@@ -28,7 +28,7 @@ class LearningEngine:
     """
     Mesin evaluasi outcome sinyal & retraining LightGBM tervalidasi:
     - Mengevaluasi sinyal historis yang sudah melewati horizon 3 jam tanpa look-ahead bias
-    - Menghitung metrik prediksi (Accuracy, F1, Brier) & profitabilitas strategi
+    - Menyerap hasil transaksi nyata (WIN & LOSS) dari TRADE_HISTORY dan SIGNAL_OUTCOME
     - Walk-forward out-of-sample validation sebelum mempromosikan model baru
     """
 
@@ -118,19 +118,63 @@ class LearningEngine:
         inserted = self.storage.append_unique_rows("SIGNAL_OUTCOME", outcome_rows, id_col_index=0)
         return {"evaluated_new": inserted}
 
+    def _extract_outcome_weights(self) -> dict[tuple[str, str], float]:
+        """
+        Memetakan pasangan (Symbol, Jam_UTC) dari TRADE_HISTORY & SIGNAL_OUTCOME
+        ke bobot pembelajaran: WIN -> 2.5x, LOSS -> 3.0x (TRADE_HISTORY aktual diprioritaskan).
+        """
+        weight_map: dict[tuple[str, str], float] = {}
+
+        # 1. Baca seluruh hasil evaluasi sinyal matang di SIGNAL_OUTCOME (WIN & LOSS)
+        outcomes = self.storage.read_recent_records("SIGNAL_OUTCOME", limit=500)
+        for out in outcomes:
+            sym = str(out.get("Symbol", "")).strip()
+            label = str(out.get("Outcome", "")).strip().upper()
+            ts_str = str(out.get("Timestamp_UTC", "")).replace(" UTC", "").strip()
+            if sym and label in ("WIN", "LOSS") and ts_str:
+                try:
+                    dt = datetime.strptime(ts_str, "%Y-%m-%d %H:%M:%S")
+                    key = (sym, dt.strftime("%Y-%m-%d %H:00"))
+                    weight_map[key] = 2.5 if label == "WIN" else 3.0
+                except ValueError:
+                    pass
+
+        # 2. Baca transaksi tertutup aktual di TRADE_HISTORY (menimpa SIGNAL_OUTCOME jika ada)
+        trades = self.storage.read_recent_records("TRADE_HISTORY", limit=500)
+        for tr in trades:
+            sym = str(tr.get("Symbol", "")).strip()
+            net_pnl = _parse_float(tr.get("Net_PnL"), 0.0)
+            opened_str = str(tr.get("Opened_At_UTC", "")).replace(" UTC", "").strip()
+            if sym and net_pnl != 0.0 and opened_str:
+                try:
+                    dt = datetime.strptime(opened_str, "%Y-%m-%d %H:%M:%S")
+                    key = (sym, dt.strftime("%Y-%m-%d %H:00"))
+                    weight_map[key] = 2.5 if net_pnl > 0 else 3.0
+                except ValueError:
+                    pass
+
+        return weight_map
+
     def run_walk_forward_retraining(self, base_url: str, execution_id: str) -> dict:
         """
         Melatih candidate model LightGBM menggunakan gabungan data historis watchlist
-        dengan time-series split & purge gap untuk mencegah data leakage.
+        + pembobotan simetris untuk pola yang terbukti WIN (2.5x) dan LOSS (3.0x).
         """
+        outcome_weights = self._extract_outcome_weights()
         frames: list[pd.DataFrame] = []
+
         for sym in self.cfg.watchlist:
             df_1h, _ = fetch_bybit_perpetual_klines(base_url, sym, interval="60", limit=999)
             df_4h, _ = fetch_bybit_perpetual_klines(base_url, sym, interval="240", limit=400)
             if df_1h is not None and len(df_1h) >= 200:
                 feat = compute_technical_features(df_1h, df_4h)
-                # Buang 3 baris terakhir agar tidak ada label belum matang
                 feat = feat.iloc[:-3].dropna(subset=FEATURE_COLUMNS + ["target"]).copy()
+                feat["symbol"] = sym
+                feat["hour_key"] = pd.to_datetime(feat["timestamp_utc"]).dt.strftime("%Y-%m-%d %H:00")
+                feat["sample_weight"] = feat.apply(
+                    lambda r: outcome_weights.get((r["symbol"], r["hour_key"]), 1.0),
+                    axis=1,
+                )
                 frames.append(feat)
 
         if not frames:
@@ -146,6 +190,7 @@ class LearningEngine:
         test_df = full_df.iloc[split_idx:]
 
         X_train, y_train = train_df[FEATURE_COLUMNS], train_df["target"].astype(int)
+        w_train = train_df["sample_weight"].values
         X_test, y_test = test_df[FEATURE_COLUMNS], test_df["target"].astype(int)
 
         hyperparams = {
@@ -160,7 +205,7 @@ class LearningEngine:
             "verbose": -1,
         }
         candidate = lgb.LGBMClassifier(**hyperparams)
-        candidate.fit(X_train, y_train)
+        candidate.fit(X_train, y_train, sample_weight=w_train)
 
         probs = candidate.predict_proba(X_test)[:, 1]
         preds = (probs >= 0.5).astype(int)
@@ -171,13 +216,11 @@ class LearningEngine:
         f1 = round(float(f1_score(y_test, preds, zero_division=0)), 4)
         brier = round(float(brier_score_loss(y_test, probs)), 4)
 
-        # Simulasi expectancy pada sinyal berkeyakinan tinggi (>=62% atau <=38%) setelah biaya
         high_conf_mask = (probs >= 0.62) | (probs <= 0.38)
         if high_conf_mask.sum() >= 10:
             hc_preds = (probs[high_conf_mask] >= 0.5).astype(int)
             hc_actual = y_test.values[high_conf_mask]
             win_rate = float((hc_preds == hc_actual).mean())
-            # Rasio TP 2.0 ATR vs SL 1.2 ATR dikurangi estimasi biaya 0.15 ATR
             expectancy = round((win_rate * 1.85) - ((1.0 - win_rate) * 1.35), 4)
         else:
             win_rate = acc
@@ -188,7 +231,6 @@ class LearningEngine:
         os.makedirs("models", exist_ok=True)
         artifact_path = f"models/{version_tag}.pkl"
 
-        # Kriteria promosi: Brier < 0.255, Accuracy >= 0.52, Expectancy > 0
         promote = (brier < 0.255) and (acc >= 0.52) and (expectancy > 0.0)
         status = "PROMOTED_ACTIVE" if promote else "REJECTED_CANDIDATE"
 
@@ -204,6 +246,8 @@ class LearningEngine:
             registry["previous_version"] = registry.get("active_version", "")
             registry["active_version"] = version_tag
 
+        win_learned_count = int((full_df["sample_weight"] == 2.5).sum())
+        loss_learned_count = int((full_df["sample_weight"] == 3.0).sum())
         metrics = {
             "accuracy": acc,
             "precision": prec,
@@ -212,6 +256,8 @@ class LearningEngine:
             "brier_score": brier,
             "high_conf_win_rate": round(win_rate, 4),
             "expectancy_r": expectancy,
+            "win_patterns_weighted": win_learned_count,
+            "loss_patterns_weighted": loss_learned_count,
         }
         registry["models"][version_tag] = {
             "artifact_path": artifact_path,
@@ -245,7 +291,7 @@ class LearningEngine:
                 len(full_df),
                 json.dumps(metrics),
                 status,
-                "Lolos kriteria out-of-sample & expectancy" if promote else "Belum melampaui ambang validasi",
+                f"Lolos validasi (learned {win_learned_count} WIN & {loss_learned_count} LOSS patterns)" if promote else "Belum melampaui ambang validasi",
             ]],
             id_col_index=0,
         )
