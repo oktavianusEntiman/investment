@@ -1,6 +1,6 @@
 {
-  "active_version": "lgbm-v20261214.2020",
-  "previous_version": "lgbm-baseline-v1.0",
+  "active_version": "lgbm-v20261215.1857",
+  "previous_version": "lgbm-v20261214.2020",
   "models": {
     "lgbm-v20261214.2020": {
       "artifact_path": "models/lgbm-v20261214.2020.pkl",
@@ -14,6 +14,23 @@
         "brier_score": 0.246,
         "high_conf_win_rate": 0.6063,
         "expectancy_r": 0.5902
+      },
+      "status": "PROMOTED_ACTIVE"
+    },
+    "lgbm-v20261215.1857": {
+      "artifact_path": "models/lgbm-v20261215.1857.pkl",
+      "trained_at_utc": "2026-12-15 18:57:23 UTC",
+      "samples": 4865,
+      "metrics": {
+        "accuracy": 0.555,
+        "precision": 0.5254,
+        "recall": 0.2787,
+        "f1_score": 0.3642,
+        "brier_score": 0.2509,
+        "high_conf_win_rate": 0.5593,
+        "expectancy_r": 0.4398,
+        "win_patterns_weighted": 2,
+        "loss_patterns_weighted": 4
       },
       "status": "PROMOTED_ACTIVE"
     }
