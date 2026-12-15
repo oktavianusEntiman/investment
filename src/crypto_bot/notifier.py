@@ -69,22 +69,27 @@ class TelegramNotifier:
 
         self.send_message("\n".join(lines))
 
-    def notify_trade_opened(self, trade_info: dict, usd_idr: float) -> None:
-        entry = float(trade_info["entry_price"])
-        sl = float(trade_info["stop_loss"])
-        tp = float(trade_info["take_profit"])
-        risk_usd = float(trade_info["estimated_risk_usd"])
-        icon = "🟢" if trade_info["direction"] == "LONG" else "🔴"
+    def notify_trade_opened(self, trade: dict, usd_idr: float) -> None:
+        side = trade.get("direction", "")
+        emoji = "🟢" if side == "LONG" else "🔴"
+        entry = float(trade.get("entry_price", 0.0))
+        sl = float(trade.get("stop_loss", 0.0))
+        tp = float(trade.get("take_profit", 0.0))
+        risk_usd = float(trade.get("risk_usd", 0.0))
+        equity = float(trade.get("current_equity", 0.0))
+        ai_note = trade.get("ai_note", "PASSED")
 
         msg = (
-            f"{icon} *TRADE OPENED ({self.mode})*\n"
-            f"• OrderLinkID: `{trade_info['order_link_id']}`\n"
-            f"• Symbol: *{trade_info['symbol']}* ({trade_info['direction']})\n"
-            f"• Entry: `${entry:,.4f}` (Rp{entry * usd_idr:,.0f})\n"
-            f"• Qty: `{trade_info['quantity']}` | Leverage: `{trade_info['leverage']}x`\n"
-            f"• Stop Loss: `${sl:,.4f}` (Rp{sl * usd_idr:,.0f})\n"
-            f"• Take Profit: `${tp:,.4f}` (Rp{tp * usd_idr:,.0f})\n"
-            f"• Est. Risk: `${risk_usd:,.2f}` (Rp{risk_usd * usd_idr:,.0f})"
+            f"{emoji} *TRADE OPENED ({self.cfg.trading_mode})*\n"
+            f"• *OrderLinkID:* `{trade.get('order_link_id', '-')}`\n"
+            f"• *Symbol:* *{trade.get('symbol', '-')}* ({side})\n"
+            f"• *Entry:* `${entry:,.4f}` (Rp{entry * usd_idr:,.0f})\n"
+            f"• *Qty:* `{trade.get('qty', 0)}` | *Leverage:* `{trade.get('leverage', 1)}x`\n"
+            f"• *Stop Loss:* `${sl:,.4f}` (Rp{sl * usd_idr:,.0f})\n"
+            f"• *Take Profit:* `${tp:,.4f}` (Rp{tp * usd_idr:,.0f})\n"
+            f"• *Est. Risk:* `${risk_usd:,.2f}` (Rp{risk_usd * usd_idr:,.0f})\n"
+            f"• *Saldo Saat Ini:* `${equity:,.2f}` (Rp{equity * usd_idr:,.0f})\n"
+            f"• *AI Guard:* {ai_note}"
         )
         self.send_message(msg)
 

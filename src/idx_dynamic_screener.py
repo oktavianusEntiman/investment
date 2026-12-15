@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta
+import html
 import json
 import os
 import re
@@ -33,7 +34,17 @@ HISTORICAL_ENDPOINT = "https://" + "use.api.co.id/stock/idx/prices"
 HEADERS = {"x-api-co-id": API_CO_ID_KEY, "Accept": "application/json"}
 
 WIB = ZoneInfo("Asia/Jakarta")
-_CACHED_GEMINI_MODEL: str | None = None
+
+# Urutan prioritas model: gemini-4-hydrogen sebagai default, lalu turun ke versi di bawahnya
+GEMINI_MODEL_CHAIN = [
+    "gemini-4-hydrogen",
+    "gemini-3.5-pro",
+    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-2.5-flash",
+    "gemini-2.0-flash",
+]
+_AVAILABLE_GEMINI_MODELS: list[str] | None = None
 
 DEFAULT_LIQUID_UNIVERSE = [
     "ACES", "ADMR", "ADRO", "AKRA", "AMMN", "AMRT", "ANTM", "ARTO", "ASII",
@@ -59,30 +70,28 @@ BEARISH_KEYWORDS = {
     "sanksi", "utang", "melemah",
 }
 
-NEWS_ANALYST_SYSTEM_PROMPT = """ROLE: STRICT SINGLE-STOCK EQUITY NEWS SENTIMENT ANALYST
-Tugas Anda adalah menilai sentimen berita HANYA untuk satu emiten target (target_ticker) berdasarkan fakta yang tertulis di dalam berita.
+NEWS_ANALYST_SYSTEM_PROMPT = """ROLE: SENIOR INSTITUTIONAL IDX EQUITY ANALYST (DEEP MULTI-FACTOR SYNTHESIS)
+Tugas Anda adalah melakukan analisa mendalam yang fokus HANYA pada satu emiten target (target_ticker) dengan mensintesiskan berita korporasi/aliran dana dan konteks teknikal/kuantitatif saham tersebut.
 
 ATURAN KETAT:
 1. Fokus Mutlak pada target_ticker:
-  - Nilai dampak berita HANYA terhadap target_ticker.
-  - Jangan melebar ke sentimen IHSG, pasar global, atau rata-rata sektor perbankan/industri secara umum.
-  - Jika berita menyebut sektor menguat tetapi target_ticker dijual asing, sentiment untuk target_ticker tetap NEGATIVE.
-2. Konteks Komparasi & Rotasi Emiten:
-  - Jika investor asing membeli saham lain (misal BBCA) dan menjual target_ticker (misal BBNI atau BBRI), maka sentiment untuk target_ticker adalah NEGATIVE.
-  - Jika target_ticker mengalami net foreign sell atau tekanan jual, sentiment adalah NEGATIVE.
-  - Jika target_ticker menerima net foreign buy, akumulasi, dividen, atau kontrak baru/ekspansi, sentiment adalah POSITIVE.
-  - Jika berita hanya menyebutkan nama target_ticker secara pasif tanpa katalis positif/negatif yang jelas, sentiment adalah NEUTRAL.
-3. Prioritas Berita Utama (Berita #1):
-  - Jadikan Berita #1 (berita paling atas/terbaru) sebagai acuan utama penilaian. Gunakan berita #2-#3 hanya jika membahas kejadian yang sama untuk melengkapi konteks.
-  - Jangan campur adukkan berita positif dari hari berbeda untuk menetralkan berita negatif hari ini.
-4. Larangan:
-  - Jangan mengarang fundamental perusahaan jika tidak tertulis di berita.
-  - Output HARUS berupa JSON valid tanpa blok Markdown dengan struktur berikut:
+   - Nilai dampak berita dan aliran modal HANYA terhadap target_ticker.
+   - Jangan melebar ke sentimen IHSG secara umum kecuali mempengaruhi arus dana asing/institusi langsung ke target_ticker.
+   - Jika investor asing melakukan rotasi keluar (net foreign sell) dari target_ticker ke saham lain, sentiment untuk target_ticker adalah NEGATIVE.
+2. Analisa Mendalam (Fundamental/Katalis + Teknikal):
+   - Jadikan BERITA UTAMA (#1) sebagai pemicu utama, didukung konteks berita #2-#5 jika relevan dengan peristiwa yang sama.
+   - Evaluasi apakah berita mendukung setup teknikal saat ini (Breakout/Pullback) atau justru berpotensi memicu 'sell on news' / bull trap (misal: harga sudah naik tinggi atau RSI mendekati jenuh beli tanpa katalis baru).
+   - Identifikasi katalis utama (dividen, kinerja kuartalan, kontrak, aksi korporasi, arus asing, komoditas) dan risiko utama yang harus diwaspadai trader swing 1-5 hari.
+3. Larangan:
+   - Jangan mengarang angka laporan keuangan yang tidak ada di konteks.
+   - Output HARUS berupa JSON valid tanpa blok Markdown dengan struktur persis seperti berikut:
 {
   "target_ticker": "KODE_SAHAM",
   "sentiment": "Positive | Negative | Neutral",
   "confidence": 0.90,
-  "summary": "Penjelasan 1 kalimat padat mengapa berita utama tersebut positif, negatif, atau netral khusus untuk target_ticker."
+  "catalyst": "Frasa singkat katalis utama (maks 8 kata)",
+  "risk_note": "Peringatan risiko utama atau konfirmasi teknikal-berita (1 kalimat singkat)",
+  "summary": "Analisa mendalam 2 kalimat yang menjelaskan dampak berita terhadap target_ticker serta keselarasan dengan momentum teknikalnya."
 }"""
 
 
@@ -144,7 +153,7 @@ def write_sheet_state(ws, key: str, value: str):
         if cell:
             ws.update(range_name=f"B{cell.row}:C{cell.row}", values=[[value, now_str]])
         else:
-            ws.append_row([key, value, now_str], value_input_option="USER_ENTERED")
+            ws.append_row([key, value, now_str], value_input_option="RAW")
     except Exception as e:
         print(f"[Warning] Gagal menulis '{key}' ke Sheet ({e})")
 
@@ -511,19 +520,11 @@ def predict_ai_swing_prob(df: pd.DataFrame, ihsg_df: pd.DataFrame) -> float:
     return round(prob_win, 1)
 
 
-def _get_available_gemini_model() -> str:
-    """Mencari model Gemini Flash aktif untuk API key ini dengan prioritas gemini-3.5-flash-lite."""
-    global _CACHED_GEMINI_MODEL
-    if _CACHED_GEMINI_MODEL:
-        return _CACHED_GEMINI_MODEL
-
-    preferred_models = [
-        "gemini-3.5-flash-lite",
-        "gemini-3.5-flash",
-        "gemini-3.0-flash",
-        "gemini-2.5-flash-lite",
-        "gemini-2.0-flash",
-    ]
+def _get_gemini_fallback_models() -> list[str]:
+    """Mengembalikan urutan model mulai dari gemini-4-hydrogen diikuti versi di bawahnya yang tersedia di API key."""
+    global _AVAILABLE_GEMINI_MODELS
+    if _AVAILABLE_GEMINI_MODELS is not None:
+        return _AVAILABLE_GEMINI_MODELS
 
     try:
         list_url = (
@@ -534,59 +535,67 @@ def _get_available_gemini_model() -> str:
         resp = requests.get(list_url, timeout=10)
         if resp.status_code == 200:
             models = resp.json().get("models", [])
-            valid_flash = [
+            valid_set = {
                 m["name"].replace("models/", "")
                 for m in models
                 if "generateContent" in m.get("supportedGenerationMethods", [])
-                and "flash" in m.get("name", "").lower()
-            ]
-            for preferred in preferred_models:
-                if preferred in valid_flash:
-                    _CACHED_GEMINI_MODEL = preferred
-                    print(f"[Info] Menggunakan model Gemini: {_CACHED_GEMINI_MODEL}")
-                    return preferred
-            if valid_flash:
-                _CACHED_GEMINI_MODEL = valid_flash[0]
-                print(f"[Info] Menggunakan model Gemini: {_CACHED_GEMINI_MODEL}")
-                return valid_flash[0]
+            }
+            ordered = [m for m in GEMINI_MODEL_CHAIN if m in valid_set]
+            if ordered:
+                _AVAILABLE_GEMINI_MODELS = ordered
+                print(f"[Info] Urutan fallback Gemini aktif: {_AVAILABLE_GEMINI_MODELS}")
+                return _AVAILABLE_GEMINI_MODELS
     except Exception as e:
         print(f"[Warning] Error cek daftar model Gemini: {e}")
 
-    _CACHED_GEMINI_MODEL = "gemini-3.5-flash-lite"
-    return _CACHED_GEMINI_MODEL
+    _AVAILABLE_GEMINI_MODELS = list(GEMINI_MODEL_CHAIN)
+    return _AVAILABLE_GEMINI_MODELS
 
 
 def _analyze_news_with_gemini(
-    ticker: str, news_items: list[dict]
-) -> dict | None:
-    """Menganalisis berita utama secara fokus untuk satu emiten target."""
+    ticker: str,
+    news_items: list[dict],
+    tech_context: dict | None = None,
+    ihsg_summary: str = "",
+) -> tuple[dict | None, str | None]:
+    """
+    Menganalisis berita & konteks teknikal saham secara mendalam.
+    Menggunakan gemini-4-hydrogen sebagai default dan otomatis fallback ke model di bawahnya jika 429/503/404.
+    """
     if not GEMINI_API_KEY or not news_items:
-        return None
+        return None, None
 
-    model_name = _get_available_gemini_model()
-    url = (
-        "https://"
-        + "generativelanguage.googleapis.com/v1beta/models/"
-        + model_name
-        + ":generateContent?key="
-        + GEMINI_API_KEY
-    )
-
-    top_news = news_items[:3]
+    model_candidates = _get_gemini_fallback_models()
+    top_news = news_items[:5]
     news_lines = []
     for i, item in enumerate(top_news):
         label = (
             "BERITA UTAMA (ACUAN)" if i == 0 else f"Berita Pendukung #{i + 1}"
         )
+        snippet_part = (
+            f" | Ringkasan: {item['snippet']}" if item.get("snippet") else ""
+        )
         news_lines.append(
-            f"- [{label}] [{item['pub_date']}] {item['title']} (Sumber: {item['source']})"
+            f"- [{label}] [{item['pub_date']}] {item['title']} (Sumber: {item['source']}){snippet_part}"
+        )
+
+    tech_block = ""
+    if tech_context:
+        tech_block = (
+            f"\nKonteks Teknikal & Kuantitatif {ticker}:\n"
+            f"- Setup: {tech_context.get('Setup', '-')}\n"
+            f"- Harga Terakhir: Rp{tech_context.get('Last Price', 0):,}\n"
+            f"- AI Swing Win Prob (LightGBM 5D): {tech_context.get('AI_Prob', 50)}%\n"
+            f"- RSI(14): {tech_context.get('RSI', '-')} | Volume Ratio: {tech_context.get('Vol Ratio', '-')}\n"
+            f"- Kondisi IHSG: {ihsg_summary}\n"
         )
 
     user_prompt = (
         f"Target Emiten: {ticker}\n"
-        f"Daftar Berita:\n"
+        f"{tech_block}\n"
+        f"Daftar Berita Terbaru:\n"
         + "\n".join(news_lines)
-        + f"\n\nTentukan apakah BERITA UTAMA berdampak Positive, Negative, atau Neutral khusus bagi saham {ticker}. "
+        + f"\n\nLakukan analisa mendalam terhadap dampak BERITA UTAMA bagi saham {ticker} serta keselarasan dengan data teknikalnya. "
         f"Kembalikan HANYA JSON valid."
     )
 
@@ -594,35 +603,66 @@ def _analyze_news_with_gemini(
         "system_instruction": {"parts": [{"text": NEWS_ANALYST_SYSTEM_PROMPT}]},
         "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
         "generationConfig": {
-            "temperature": 0.0,
+            "temperature": 0.1,
             "responseMimeType": "application/json",
         },
     }
 
-    try:
-        resp = requests.post(url, json=payload, timeout=15)
-        if resp.status_code == 200:
-            raw_text = resp.json()["candidates"][0]["content"]["parts"][0][
-                "text"
-            ].strip()
-            raw_text = re.sub(
-                r"^```json\s*|\s*```$", "", raw_text, flags=re.MULTILINE
-            ).strip()
-            return json.loads(raw_text)
-        else:
-            print(
-                f"[Warning] Gemini API ({model_name}) status {resp.status_code} untuk {ticker}: {resp.text[:200]}"
-            )
-    except Exception as e:
-        print(f"[Warning] Gagal analisis Gemini untuk {ticker} ({e})")
+    for model_name in model_candidates:
+        url = (
+            "https://"
+            + "generativelanguage.googleapis.com/v1beta/models/"
+            + model_name
+            + ":generateContent?key="
+            + GEMINI_API_KEY
+        )
+        try:
+            # Coba maksimal 2x untuk 503 sementara pada model utama sebelum turun ke versi di bawahnya
+            max_attempts = 2 if model_name == "gemini-4-hydrogen" else 1
+            for attempt in range(max_attempts):
+                resp = requests.post(url, json=payload, timeout=25)
+                if resp.status_code == 200:
+                    raw_text = resp.json()["candidates"][0]["content"]["parts"][0][
+                        "text"
+                    ].strip()
+                    raw_text = re.sub(
+                        r"^```json\s*|\s*```$", "", raw_text, flags=re.MULTILINE
+                    ).strip()
+                    parsed = json.loads(raw_text)
+                    return parsed, model_name
 
-    return None
+                if resp.status_code == 503 and attempt + 1 < max_attempts:
+                    print(f"[Info] {model_name} 503 sementara untuk {ticker}, retry sekali...")
+                    time.sleep(2)
+                    continue
+
+                if resp.status_code in (429, 503, 500, 404):
+                    print(
+                        f"[Fallback] {model_name} status {resp.status_code} untuk {ticker}, beralih ke model berikutnya..."
+                    )
+                    break
+                else:
+                    print(
+                        f"[Warning] Gemini API ({model_name}) status {resp.status_code} untuk {ticker}: {resp.text[:180]}"
+                    )
+                    break
+        except Exception as e:
+            print(f"[Fallback] Error pada {model_name} untuk {ticker} ({e}), beralih ke model berikutnya...")
+
+    return None, None
+
+
+def _clean_html_text(raw_html: str) -> str:
+    if not raw_html:
+        return ""
+    no_tags = re.sub(r"<[^>]+>", " ", html.unescape(raw_html))
+    return re.sub(r"\s+", " ", no_tags).strip()
 
 
 def _fetch_rss_items(
     rss_url: str, ticker_upper: str | None = None
 ) -> list[dict]:
-    """Mengambil item berita dari URL RSS dengan header browser."""
+    """Mengambil item berita + snippet deskripsi dari URL RSS."""
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -643,6 +683,7 @@ def _fetch_rss_items(
     for item in items:
         title_el = item.find("title")
         pub_el = item.find("pubDate")
+        desc_el = item.find("description")
         if title_el is None or not title_el.text:
             continue
 
@@ -656,11 +697,15 @@ def _fetch_rss_items(
         clean_title = parts[0].strip()
         source = parts[1].strip() if len(parts) > 1 else "Media Pasar Modal"
         pub_date = pub_el.text.strip() if pub_el is not None else "UNKNOWN"
+        snippet = _clean_html_text(desc_el.text if desc_el is not None else "")
+        if snippet.lower().startswith(clean_title.lower()[:30]):
+            snippet = ""
 
         results.append({
             "title": clean_title,
             "source": source,
             "pub_date": pub_date,
+            "snippet": snippet[:220],
         })
         if len(results) >= 5:
             break
@@ -684,8 +729,12 @@ def _score_clause_fallback(clause_lower: str) -> int:
     return 0
 
 
-def get_news_sentiment(ticker: str) -> dict:
-    """Mengambil 5 berita terbaru emiten & menganalisisnya via Gemini AI (dengan fallback rule-based)."""
+def get_news_sentiment(
+    ticker: str,
+    tech_context: dict | None = None,
+    ihsg_summary: str = "",
+) -> dict:
+    """Mengambil 5 berita terbaru emiten & melakukan analisa mendalam via Gemini (default: gemini-4-hydrogen)."""
     ticker_upper = ticker.upper()
     query = urllib.parse.quote(f"{ticker_upper} saham")
     google_rss = (
@@ -698,7 +747,10 @@ def get_news_sentiment(ticker: str) -> dict:
     default_result = {
         "badge": "⚪ Neutral (Berita Tidak Tersedia)",
         "headline": "",
+        "catalyst": "",
+        "risk_note": "",
         "analysis": "",
+        "model_used": "-",
         "raw_json": None,
     }
 
@@ -724,15 +776,22 @@ def get_news_sentiment(ticker: str) -> dict:
             print(f"[Info] Tidak ada berita ditemukan untuk {ticker_upper}.")
             return default_result
 
-        top_headline = news_items[0]["title"][:65] + (
-            "..." if len(news_items[0]["title"]) > 65 else ""
+        top_headline = news_items[0]["title"][:75] + (
+            "..." if len(news_items[0]["title"]) > 75 else ""
         )
 
-        # 1. Analisis fokus pada berita utama menggunakan Gemini API
-        ai_analysis = _analyze_news_with_gemini(ticker_upper, news_items)
+        # 1. Analisa mendalam dengan gemini-4-hydrogen (fallback otomatis ke versi di bawahnya)
+        ai_analysis, used_model = _analyze_news_with_gemini(
+            ticker_upper,
+            news_items,
+            tech_context=tech_context,
+            ihsg_summary=ihsg_summary,
+        )
         if ai_analysis and isinstance(ai_analysis, dict):
             ticker_sent = str(ai_analysis.get("sentiment", "Neutral")).strip()
             conf = int(round(float(ai_analysis.get("confidence", 0.85)) * 100))
+            catalyst = str(ai_analysis.get("catalyst", "")).strip()
+            risk_note = str(ai_analysis.get("risk_note", "")).strip()
             summary = str(ai_analysis.get("summary", "")).strip()
 
             if ticker_sent.lower() == "positive":
@@ -745,11 +804,14 @@ def get_news_sentiment(ticker: str) -> dict:
             return {
                 "badge": badge,
                 "headline": top_headline,
+                "catalyst": catalyst,
+                "risk_note": risk_note,
                 "analysis": summary,
+                "model_used": used_model or "-",
                 "raw_json": ai_analysis,
             }
 
-        # 2. Fallback rule-based
+        # 2. Fallback rule-based jika semua model Gemini limit/unavailable
         total_score = 0
         for idx, n in enumerate(news_items):
             weight = 2 if idx == 0 else 1
@@ -777,7 +839,10 @@ def get_news_sentiment(ticker: str) -> dict:
         return {
             "badge": badge,
             "headline": top_headline,
-            "analysis": "Rule-based sentiment",
+            "catalyst": "",
+            "risk_note": "",
+            "analysis": "Rule-based sentiment (Gemini quota/503 fallback)",
+            "model_used": "rule-based",
             "raw_json": None,
         }
 
@@ -805,6 +870,7 @@ def scan_liquid_market(
     ws,
     state: dict,
     ihsg_df: pd.DataFrame,
+    ihsg_summary: str = "",
     min_tx_value_idr: float = 15_000_000_000,
 ):
     watchlist = get_dynamic_lq45_watchlist(ws, state)
@@ -900,13 +966,20 @@ def scan_liquid_market(
     )
 
     for item in top_candidates[:5]:
-        news_res = get_news_sentiment(item["Ticker"])
+        news_res = get_news_sentiment(
+            item["Ticker"],
+            tech_context=item,
+            ihsg_summary=ihsg_summary,
+        )
         item["SentimentBadge"] = news_res["badge"]
         item["Headline"] = news_res["headline"]
+        item["Catalyst"] = news_res["catalyst"]
+        item["RiskNote"] = news_res["risk_note"]
         item["NewsAnalysis"] = news_res["analysis"]
+        item["ModelUsed"] = news_res["model_used"]
         if news_res["raw_json"]:
             print(
-                f"[JSON Sentiment {item['Ticker']}]:",
+                f"[JSON Deep Analysis {item['Ticker']} ({news_res['model_used']})]:",
                 json.dumps(news_res["raw_json"], ensure_ascii=False),
             )
         time.sleep(1.5)
@@ -943,7 +1016,11 @@ if __name__ == "__main__":
 
     ihsg_df, ihsg_summary = get_ihsg_context()
     hasil_scan = scan_liquid_market(
-        ws, state, ihsg_df, min_tx_value_idr=15_000_000_000
+        ws,
+        state,
+        ihsg_df,
+        ihsg_summary=ihsg_summary,
+        min_tx_value_idr=15_000_000_000,
     )
 
     if is_after_hours_trial:
@@ -972,11 +1049,15 @@ if __name__ == "__main__":
                 if item["AI_Prob"] >= 65
                 else ("✅" if item["AI_Prob"] >= 55 else "⚠️")
             )
-            news_block = f"• Berita: {item['SentimentBadge']}"
+            news_block = f"• Sentimen ({item.get('ModelUsed', '-')}): {item['SentimentBadge']}"
+            if item.get("Catalyst"):
+                news_block += f" | Katalis: *{item['Catalyst']}*"
             if item.get("Headline"):
-                news_block += f" — _{item['Headline']}_"
+                news_block += f"\n  ↳ _Berita:_ {item['Headline']}"
             if item.get("NewsAnalysis"):
-                news_block += f"\n  ↳ _{item['NewsAnalysis']}_"
+                news_block += f"\n  ↳ _Analisa:_ {item['NewsAnalysis']}"
+            if item.get("RiskNote"):
+                news_block += f"\n  ↳ _Risiko:_ {item['RiskNote']}"
 
             lines.append(
                 f"*{item['Ticker']}* ({item['Setup']})\n"

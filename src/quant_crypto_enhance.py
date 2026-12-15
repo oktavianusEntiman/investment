@@ -251,18 +251,25 @@ def main() -> None:
                     processed_signal_ids=processed_ids,
                 )
                 if approval.approved:
-                    exec_res = exec_engine.execute_signal(sig, approval)
-                    exec_status = exec_res["status"]
-                    if exec_res.get("executed"):
-                        processed_ids.add(sig.signal_id)
-                        notifier.notify_trade_opened(exec_res, usd_idr)
-                        open_positions = client.get_open_positions()
-                        wallet = client.get_usdt_wallet_balance()
-                        storage.append_unique_rows(
-                            "POSITION_HISTORY",
-                            _build_position_rows(open_positions, execution_id, suffix="-POST"),
-                            id_col_index=0,
-                        )
+                        exec_res = exec_engine.execute_signal(sig, approval)
+                        exec_status = f"{exec_res['status']} | AI:{verdict.decision} ({verdict.reason})"
+                        if exec_res.get("executed"):
+                            processed_ids.add(sig.signal_id)
+                            open_positions = client.get_open_positions()
+                            wallet = client.get_usdt_wallet_balance()
+                            latest_equity = wallet["equity"] if wallet["equity"] > 0 else current_equity
+                            current_equity = latest_equity
+
+                            exec_res["current_equity"] = latest_equity
+                            exec_res["ai_note"] = (
+                                f"{verdict.decision} [{verdict.model_used}]: {verdict.reason}"
+                            )
+                            notifier.notify_trade_opened(exec_res, usd_idr)
+                            storage.append_unique_rows(
+                                "POSITION_HISTORY",
+                                _build_position_rows(open_positions, execution_id, suffix="-POST"),
+                                id_col_index=0,
+                            )
                 else:
                     exec_status = f"REJECTED_RISK: {approval.reason}"
             elif cb_tripped and sig.predicted_direction in ("LONG", "SHORT"):
