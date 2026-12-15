@@ -1,5 +1,21 @@
 {
-    "active_version": "lgbm-baseline-v1.0",
-    "previous_version": "",
-    "models": {}
+  "active_version": "lgbm-v20261214.2020",
+  "previous_version": "lgbm-baseline-v1.0",
+  "models": {
+    "lgbm-v20261214.2020": {
+      "artifact_path": "models/lgbm-v20261214.2020.pkl",
+      "trained_at_utc": "2026-12-14 20:20:47 UTC",
+      "samples": 4865,
+      "metrics": {
+        "accuracy": 0.5694,
+        "precision": 0.5882,
+        "recall": 0.3233,
+        "f1_score": 0.4172,
+        "brier_score": 0.246,
+        "high_conf_win_rate": 0.6063,
+        "expectancy_r": 0.5902
+      },
+      "status": "PROMOTED_ACTIVE"
+    }
+  }
 }
