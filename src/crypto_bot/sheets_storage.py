@@ -88,6 +88,60 @@ class SheetsStorage:
                 ws = self.spreadsheet.add_worksheet(title=title, rows=500, cols=len(headers))
                 ws.update(range_name="A1", values=[headers])
                 self._ws_cache[title] = ws
+        self.apply_master_dropdowns()
+
+    def apply_master_dropdowns(self) -> None:
+        """
+        Memasang Data Validation (dropdown) pada sel parameter master di RISK_STATE & CONFIG
+        tanpa menghapus atau menimpa nilai yang sudah tersimpan di Google Sheets.
+        """
+        dropdown_rules = {
+            "RISK_STATE": {
+                "trading_status": ["ACTIVE", "PAUSED"],
+            },
+            "CONFIG": {
+                "TRADING_MODE": ["BYBIT_DEMO", "BYBIT_LIVE"],
+                "ENABLE_LIVE_TRADING": ["false", "true"],
+                "PRIMARY_TIMEFRAME": ["15", "30", "60", "240"],
+                "CONFIRM_TIMEFRAME": ["60", "240", "D"],
+            },
+        }
+
+        requests_payload: list[dict] = []
+
+        for sheet_name, key_options in dropdown_rules.items():
+            try:
+                ws = self.sheet.worksheet(sheet_name)
+                col_keys = ws.col_values(1)  # Kolom A berisi nama Key/Parameter
+            except Exception:
+                continue
+
+            for key_name, allowed_values in key_options.items():
+                if key_name not in col_keys:
+                    continue
+                row_idx = col_keys.index(key_name)  # 0-based index baris target
+                requests_payload.append({
+                    "setDataValidation": {
+                        "range": {
+                            "sheetId": ws.id,
+                            "startRowIndex": row_idx,
+                            "endRowIndex": row_idx + 1,
+                            "startColumnIndex": 1,  # Kolom B (Value)
+                            "endColumnIndex": 2,
+                        },
+                        "rule": {
+                            "condition": {
+                                "type": "ONE_OF_LIST",
+                                "values": [{"userEnteredValue": v} for v in allowed_values],
+                            },
+                            "showCustomUi": True,
+                            "strict": True,
+                        },
+                    }
+                })
+
+        if requests_payload:
+            self.sheet.batch_update({"requests": requests_payload})
 
     def get_ws(self, title: str) -> gspread.Worksheet:
         if title not in self._ws_cache:
