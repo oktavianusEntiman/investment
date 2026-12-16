@@ -93,7 +93,7 @@ class SheetsStorage:
     def apply_master_dropdowns(self) -> None:
         """
         Memasang Data Validation (dropdown) pada sel parameter master di RISK_STATE & CONFIG
-        tanpa menghapus atau menimpa nilai yang sudah tersimpan di Google Sheets.
+        tanpa menghapus nilai yang sudah tersimpan di Google Sheets.
         """
         dropdown_rules = {
             "RISK_STATE": {
@@ -112,21 +112,22 @@ class SheetsStorage:
         for sheet_name, key_options in dropdown_rules.items():
             try:
                 ws = self.sheet.worksheet(sheet_name)
-                col_keys = ws.col_values(1)  # Kolom A berisi nama Key/Parameter
-            except Exception:
+                col_keys = [k.strip() for k in ws.col_values(1)]
+            except Exception as e:
+                print(f"[Warning] Gagal membaca key dropdown {sheet_name}: {e}")
                 continue
 
             for key_name, allowed_values in key_options.items():
                 if key_name not in col_keys:
                     continue
-                row_idx = col_keys.index(key_name)  # 0-based index baris target
+                row_idx = col_keys.index(key_name)
                 requests_payload.append({
                     "setDataValidation": {
                         "range": {
                             "sheetId": ws.id,
                             "startRowIndex": row_idx,
                             "endRowIndex": row_idx + 1,
-                            "startColumnIndex": 1,  # Kolom B (Value)
+                            "startColumnIndex": 1,
                             "endColumnIndex": 2,
                         },
                         "rule": {
@@ -141,7 +142,10 @@ class SheetsStorage:
                 })
 
         if requests_payload:
-            self.sheet.batch_update({"requests": requests_payload})
+            try:
+                self.sheet.batch_update({"requests": requests_payload})
+            except Exception as e:
+                print(f"[Warning] Gagal memasang dropdown Google Sheets: {e}")
 
     def get_ws(self, title: str) -> gspread.Worksheet:
         if title not in self._ws_cache:
@@ -175,6 +179,8 @@ class SheetsStorage:
             ws.batch_update(batch_data, value_input_option="RAW")
         if new_rows:
             ws.append_rows(new_rows, value_input_option="RAW")
+        if sheet_name in ("RISK_STATE", "CONFIG"):
+            self.apply_master_dropdowns()
 
     def append_unique_rows(self, title: str, rows: list[list], id_col_index: int = 0) -> int:
         """Menambahkan banyak baris sekaligus sambil mencegah duplikasi berdasarkan kolom ID."""

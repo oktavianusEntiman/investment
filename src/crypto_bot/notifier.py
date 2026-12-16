@@ -19,24 +19,29 @@ class TelegramNotifier:
         retries = Retry(total=3, backoff_factor=1.5, status_forcelist=[429, 500, 502, 503, 504])
         self.session.mount("https://", HTTPAdapter(max_retries=retries))
 
-    def send_message(self, text: str) -> bool:
-        if not self.token or not self.chat_id:
-            print("[Telegram Disabled - Console Output]\n", text)
-            return False
+    def _sheet_link_line(self) -> str:
+        gsheet_id = getattr(self.cfg, "gsheet_id", "").strip()
+        if not gsheet_id:
+            return ""
+        url = f"https://docs.google.com/spreadsheets/d/{gsheet_id}/edit"
+        return f"\n📊 [Buka Google Sheets]({url})"
 
-        url = f"https://api.telegram.org/bot{self.token}/sendMessage"
+    def send_message(self, text: str) -> None:
+        if not self.cfg.telegram_bot_token or not self.cfg.telegram_chat_id:
+            print(text)
+            return
+
+        url = f"https://api.telegram.org/bot{self.cfg.telegram_bot_token}/sendMessage"
         payload = {
-            "chat_id": self.chat_id,
+            "chat_id": self.cfg.telegram_chat_id,
             "text": text,
             "parse_mode": "Markdown",
             "disable_web_page_preview": True,
         }
         try:
-            resp = self.session.post(url, json=payload, timeout=15)
-            return resp.status_code == 200
+            requests.post(url, json=payload, timeout=15)
         except Exception as e:
-            print(f"[Warning] Gagal mengirim notifikasi Telegram: {e}")
-            return False
+            print(f"[Warning] Gagal kirim Telegram: {e}")
 
     def notify_market_analysis(
         self,
@@ -107,13 +112,17 @@ class TelegramNotifier:
         )
         self.send_message(msg)
 
+    # Contoh pada notify_risk_alert:
     def notify_risk_alert(self, title: str, detail: str, risk_state: dict) -> None:
+        eq = risk_state.get("current_equity", "-")
+        losses = risk_state.get("consecutive_losses", "-")
+        status = risk_state.get("trading_status", "PAUSED")
         msg = (
             f"🚨 *RISK ALERT — {title}*\n"
-            f"• Mode: `{self.mode}`\n"
-            f"• Detail: {detail}\n"
-            f"• Equity: `${risk_state.get('current_equity', '-')}` | "
-            f"Consecutive Losses: `{risk_state.get('consecutive_losses', '0')}`\n"
-            f"• Status: `TRADING PAUSED (Posisi aktif tetap dilindungi SL/TP)`"
+            f"• *Mode:* `{self.cfg.trading_mode}`\n"
+            f"• *Detail:* {detail}\n"
+            f"• *Equity:* `${eq}` | *Consecutive Losses:* `{losses}`\n"
+            f"• *Status:* *{status}*"
+            f"{self._sheet_link_line()}"
         )
         self.send_message(msg)
