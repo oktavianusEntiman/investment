@@ -608,7 +608,14 @@ def _analyze_news_with_gemini(
         },
     }
 
+    MAX_AI_ATTEMPTS = 3
+    attempts = 0
+
     for model_name in model_candidates:
+        if attempts >= MAX_AI_ATTEMPTS:
+            break
+        attempts += 1
+
         url = (
             "https://"
             + "generativelanguage.googleapis.com/v1beta/models/"
@@ -617,37 +624,24 @@ def _analyze_news_with_gemini(
             + GEMINI_API_KEY
         )
         try:
-            # Coba maksimal 2x untuk 503 sementara pada model utama sebelum turun ke versi di bawahnya
-            max_attempts = 2 if model_name == "gemini-4-hydrogen" else 1
-            for attempt in range(max_attempts):
-                resp = requests.post(url, json=payload, timeout=25)
-                if resp.status_code == 200:
-                    raw_text = resp.json()["candidates"][0]["content"]["parts"][0][
-                        "text"
-                    ].strip()
-                    raw_text = re.sub(
-                        r"^```json\s*|\s*```$", "", raw_text, flags=re.MULTILINE
-                    ).strip()
-                    parsed = json.loads(raw_text)
-                    return parsed, model_name
+            resp = requests.post(url, json=payload, timeout=25)
+            if resp.status_code == 200:
+                raw_text = resp.json()["candidates"][0]["content"]["parts"][0][
+                    "text"
+                ].strip()
+                raw_text = re.sub(
+                    r"^```json\s*|\s*```$", "", raw_text, flags=re.MULTILINE
+                ).strip()
+                parsed = json.loads(raw_text)
+                return parsed, model_name
 
-                if resp.status_code == 503 and attempt + 1 < max_attempts:
-                    print(f"[Info] {model_name} 503 sementara untuk {ticker}, retry sekali...")
-                    time.sleep(2)
-                    continue
-
-                if resp.status_code in (429, 503, 500, 404):
-                    print(
-                        f"[Fallback] {model_name} status {resp.status_code} untuk {ticker}, beralih ke model berikutnya..."
-                    )
-                    break
-                else:
-                    print(
-                        f"[Warning] Gemini API ({model_name}) status {resp.status_code} untuk {ticker}: {resp.text[:180]}"
-                    )
-                    break
+            print(
+                f"[Fallback] Percobaan {attempts}/{MAX_AI_ATTEMPTS} ({model_name}) status {resp.status_code} untuk {ticker}"
+            )
         except Exception as e:
-            print(f"[Fallback] Error pada {model_name} untuk {ticker} ({e}), beralih ke model berikutnya...")
+            print(
+                f"[Fallback] Percobaan {attempts}/{MAX_AI_ATTEMPTS} ({model_name}) error untuk {ticker}: {e}"
+            )
 
     return None, None
 

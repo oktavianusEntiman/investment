@@ -37,9 +37,10 @@ class AIGuardVerdict:
 
 
 class AIRiskGuard:
-    def __init__(self, cache_ttl_seconds: int = 10800):
+    def __init__(self, cache_ttl_seconds: int = 10800, max_ai_attempts: int = 3):
         self.api_key = os.getenv("GEMINI_API_KEY", "").strip()
-        self.cache_ttl = cache_ttl_seconds  # Default cache 3 jam per simbol+arah
+        self.cache_ttl = cache_ttl_seconds  # Cache 3 jam per simbol+arah
+        self.max_ai_attempts = max_ai_attempts
 
     def _fetch_crypto_headlines(self, symbol: str) -> list[str]:
         coin = symbol.replace("USDT", "").upper()
@@ -114,7 +115,12 @@ class AIRiskGuard:
             },
         }
 
+        attempts = 0
         for model_name in GEMINI_MODEL_CHAIN:
+            if attempts >= self.max_ai_attempts:
+                break
+            attempts += 1
+
             url = (
                 f"https://generativelanguage.googleapis.com/v1beta/models/"
                 f"{model_name}:generateContent?key={self.api_key}"
@@ -147,16 +153,15 @@ class AIRiskGuard:
                         model_used=model_name,
                     )
 
-                if resp.status_code in (429, 503, 500, 404):
-                    continue
-            except Exception:
-                continue
+                print(f"[AIRiskGuard] Percobaan {attempts}/{self.max_ai_attempts} ({model_name}) status {resp.status_code}")
+            except Exception as e:
+                print(f"[AIRiskGuard] Percobaan {attempts}/{self.max_ai_attempts} ({model_name}) error: {e}")
 
-        # Fail-safe: jika semua model Gemini sibuk/limit, perkecil risiko 0.5x agar tetap aman
+        # Fail-safe setelah 3x percobaan gagal: kurangi ukuran posisi 50% demi keamanan
         return AIGuardVerdict(
             approved=True,
             decision="SKIPPED_FALLBACK",
             risk_multiplier=0.5,
-            reason="Gemini 429/503 fallback: ukuran posisi dikurangi 50% demi keamanan.",
+            reason=f"AI fallback ({self.max_ai_attempts}x limit/503): ukuran posisi dikurangi 50%.",
             model_used="fallback-safe",
         )
