@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
 import uuid
+from crypto_bot.ai_risk_guard import AIRiskGuard
 from crypto_bot.bybit_client import BybitV5Client
 from crypto_bot.config import UTC, TradingConfig
 from crypto_bot.execution_engine import ExecutionEngine
@@ -234,6 +235,7 @@ def main() -> None:
             risk_state["pause_reason"] = ""
 
         # 8. Eksekusi Order Demo Jika Memenuhi Syarat
+        ai_guard = AIRiskGuard(cache_ttl_seconds=10800)  # Cache 3 jam untuk hemat token
         processed_ids = {
             r.get("Signal_ID") for r in storage.read_recent_records("SIGNAL_HISTORY", limit=300)
         }
@@ -251,6 +253,41 @@ def main() -> None:
                     processed_signal_ids=processed_ids,
                 )
                 if approval.approved:
+                    # 1. Evaluasi AI Risk Guard sebelum eksekusi order
+                    verdict = ai_guard.evaluate_trade(sig, risk_state)
+                    if not verdict.approved:
+                        exec_status = f"REJECTED_AI_GUARD ({verdict.model_used}): {verdict.reason}"
+                    else:
+                        if verdict.risk_multiplier < 1.0:
+                            qty_step = float(rules.get("qty_step", 0.001))
+                            min_qty = float(rules.get("min_qty", qty_step))
+                            scaled_qty = int((approval.qty * verdict.risk_multiplier) / qty_step) * qty_step
+                            if scaled_qty < min_qty:
+                                exec_status = f"REJECTED_AI_SIZE: Qty setelah {verdict.decision} di bawah min_qty"
+                                signal_rows.append([
+                                    sig.signal_id,
+                                    sig.timestamp_utc,
+                                    sig.symbol,
+                                    sig.timeframe,
+                                    sig.current_price,
+                                    sig.prob_up,
+                                    sig.prob_down,
+                                    sig.predicted_direction,
+                                    sig.signal_strength,
+                                    sig.confidence_score,
+                                    sig.recommended_entry,
+                                    sig.stop_loss,
+                                    sig.take_profit,
+                                    sig.risk_reward,
+                                    sig.rank_score,
+                                    sig.model_version,
+                                    exec_status,
+                                ])
+                                continue
+                            approval.qty = round(scaled_qty, 6)
+                            approval.risk_usd = round(approval.risk_usd * verdict.risk_multiplier, 2)
+
+                        # 2. Kirim order ke Bybit & sertakan saldo terkini + alasan AI di Telegram
                         exec_res = exec_engine.execute_signal(sig, approval)
                         exec_status = f"{exec_res['status']} | AI:{verdict.decision} ({verdict.reason})"
                         if exec_res.get("executed"):
