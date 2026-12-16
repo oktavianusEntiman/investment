@@ -15,31 +15,31 @@ class TelegramNotifier:
         self.token = cfg.telegram_bot_token
         self.chat_id = cfg.telegram_chat_id
         self.mode = cfg.trading_mode
+        self.gsheet_id = getattr(cfg, "gsheet_id", "").strip()
         self.session = requests.Session()
         retries = Retry(total=3, backoff_factor=1.5, status_forcelist=[429, 500, 502, 503, 504])
         self.session.mount("https://", HTTPAdapter(max_retries=retries))
 
     def _sheet_link_line(self) -> str:
-        gsheet_id = getattr(self.cfg, "gsheet_id", "").strip()
-        if not gsheet_id:
+        if not self.gsheet_id:
             return ""
-        url = f"https://docs.google.com/spreadsheets/d/{gsheet_id}/edit"
+        url = f"https://docs.google.com/spreadsheets/d/{self.gsheet_id}/edit"
         return f"\n📊 [Buka Google Sheets]({url})"
 
     def send_message(self, text: str) -> None:
-        if not self.cfg.telegram_bot_token or not self.cfg.telegram_chat_id:
+        if not self.token or not self.chat_id:
             print(text)
             return
 
-        url = f"https://api.telegram.org/bot{self.cfg.telegram_bot_token}/sendMessage"
+        url = f"https://api.telegram.org/bot{self.token}/sendMessage"
         payload = {
-            "chat_id": self.cfg.telegram_chat_id,
+            "chat_id": self.chat_id,
             "text": text,
             "parse_mode": "Markdown",
             "disable_web_page_preview": True,
         }
         try:
-            requests.post(url, json=payload, timeout=15)
+            self.session.post(url, json=payload, timeout=15)
         except Exception as e:
             print(f"[Warning] Gagal kirim Telegram: {e}")
 
@@ -72,7 +72,8 @@ class TelegramNotifier:
                 f"• R/R: `1:{s.risk_reward}` | Model: `{s.model_version}`\n"
             )
 
-        self.send_message("\n".join(lines))
+        msg = "\n".join(lines).rstrip() + self._sheet_link_line()
+        self.send_message(msg)
 
     def notify_trade_opened(self, trade: dict, usd_idr: float) -> None:
         side = trade.get("direction", "")
@@ -85,7 +86,7 @@ class TelegramNotifier:
         ai_note = trade.get("ai_note", "PASSED")
 
         msg = (
-            f"{emoji} *TRADE OPENED ({self.cfg.trading_mode})*\n"
+            f"{emoji} *TRADE OPENED ({self.mode})*\n"
             f"• *OrderLinkID:* `{trade.get('order_link_id', '-')}`\n"
             f"• *Symbol:* *{trade.get('symbol', '-')}* ({side})\n"
             f"• *Entry:* `${entry:,.4f}` (Rp{entry * usd_idr:,.0f})\n"
@@ -95,6 +96,7 @@ class TelegramNotifier:
             f"• *Est. Risk:* `${risk_usd:,.2f}` (Rp{risk_usd * usd_idr:,.0f})\n"
             f"• *Saldo Saat Ini:* `${equity:,.2f}` (Rp{equity * usd_idr:,.0f})\n"
             f"• *AI Guard:* {ai_note}"
+            f"{self._sheet_link_line()}"
         )
         self.send_message(msg)
 
@@ -109,17 +111,17 @@ class TelegramNotifier:
             f"• Exit Price: `${float(close_info.get('exit_price', 0)):,.4f}`\n"
             f"• Net PnL: `${pnl:+,.2f}` (Rp{pnl * usd_idr:+,.0f}) | Fee: `${fee:,.4f}`\n"
             f"• Alasan: _{close_info.get('reason', 'Closed')}_"
+            f"{self._sheet_link_line()}"
         )
         self.send_message(msg)
 
-    # Contoh pada notify_risk_alert:
     def notify_risk_alert(self, title: str, detail: str, risk_state: dict) -> None:
         eq = risk_state.get("current_equity", "-")
         losses = risk_state.get("consecutive_losses", "-")
         status = risk_state.get("trading_status", "PAUSED")
         msg = (
             f"🚨 *RISK ALERT — {title}*\n"
-            f"• *Mode:* `{self.cfg.trading_mode}`\n"
+            f"• *Mode:* `{self.mode}`\n"
             f"• *Detail:* {detail}\n"
             f"• *Equity:* `${eq}` | *Consecutive Losses:* `{losses}`\n"
             f"• *Status:* *{status}*"

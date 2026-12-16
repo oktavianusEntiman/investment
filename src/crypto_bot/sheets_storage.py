@@ -79,7 +79,7 @@ class SheetsStorage:
         self._ws_cache: dict[str, gspread.Worksheet] = {}
 
     def ensure_all_worksheets(self) -> None:
-        """Memastikan seluruh 13 tab (12 trading/AI + State) tersedia dengan header baku."""
+        """Memastikan seluruh 13 tab tersedia dengan header baku."""
         existing = {ws.title: ws for ws in self.spreadsheet.worksheets()}
         self._ws_cache.update(existing)
 
@@ -109,12 +109,12 @@ class SheetsStorage:
 
         requests_payload: list[dict] = []
 
-        for sheet_name, key_options in dropdown_rules.items():
+        for target_tab, key_options in dropdown_rules.items():
             try:
-                ws = self.sheet.worksheet(sheet_name)
+                ws = self.get_ws(target_tab)
                 col_keys = [k.strip() for k in ws.col_values(1)]
             except Exception as e:
-                print(f"[Warning] Gagal membaca key dropdown {sheet_name}: {e}")
+                print(f"[Warning] Gagal membaca key dropdown {target_tab}: {e}")
                 continue
 
             for key_name, allowed_values in key_options.items():
@@ -143,7 +143,7 @@ class SheetsStorage:
 
         if requests_payload:
             try:
-                self.sheet.batch_update({"requests": requests_payload})
+                self.spreadsheet.batch_update({"requests": requests_payload})
             except Exception as e:
                 print(f"[Warning] Gagal memasang dropdown Google Sheets: {e}")
 
@@ -179,7 +179,7 @@ class SheetsStorage:
             ws.batch_update(batch_data, value_input_option="RAW")
         if new_rows:
             ws.append_rows(new_rows, value_input_option="RAW")
-        if sheet_name in ("RISK_STATE", "CONFIG"):
+        if title in ("RISK_STATE", "CONFIG"):
             self.apply_master_dropdowns()
 
     def append_unique_rows(self, title: str, rows: list[list], id_col_index: int = 0) -> int:
