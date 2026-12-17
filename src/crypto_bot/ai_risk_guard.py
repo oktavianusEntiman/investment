@@ -11,7 +11,6 @@ from .predictor import SignalPrediction
 
 GEMINI_MODEL_CHAIN = [
     "gemini-4-hydrogen",
-    "gemini-3.5-pro",
     "gemini-3.5-flash",
     "gemini-3.5-flash-lite",
     "gemini-2.5-flash",
@@ -126,7 +125,7 @@ class AIRiskGuard:
                 f"{model_name}:generateContent?key={self.api_key}"
             )
             try:
-                resp = requests.post(url, json=payload, timeout=18)
+                resp = requests.post(url, json=payload, timeout=25)
                 if resp.status_code == 200:
                     raw = resp.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
                     raw = re.sub(r"^```json\s*|\s*```$", "", raw, flags=re.MULTILINE).strip()

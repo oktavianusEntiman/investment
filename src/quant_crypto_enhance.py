@@ -261,31 +261,41 @@ def main() -> None:
                         if verdict.risk_multiplier < 1.0:
                             qty_step = float(rules.get("qty_step", 0.001))
                             min_qty = float(rules.get("min_qty", qty_step))
-                            scaled_qty = int((approval.qty * verdict.risk_multiplier) / qty_step) * qty_step
-                            if scaled_qty < min_qty:
-                                exec_status = f"REJECTED_AI_SIZE: Qty setelah {verdict.decision} di bawah min_qty"
-                                signal_rows.append([
-                                    sig.signal_id,
-                                    sig.timestamp_utc,
-                                    sig.symbol,
-                                    sig.timeframe,
-                                    sig.current_price,
-                                    sig.prob_up,
-                                    sig.prob_down,
-                                    sig.predicted_direction,
-                                    sig.signal_strength,
-                                    sig.confidence_score,
-                                    sig.recommended_entry,
-                                    sig.stop_loss,
-                                    sig.take_profit,
-                                    sig.risk_reward,
-                                    sig.rank_score,
-                                    sig.model_version,
-                                    exec_status,
-                                ])
-                                continue
-                            approval.qty = round(scaled_qty, 6)
-                            approval.risk_usd = round(approval.risk_usd * verdict.risk_multiplier, 2)
+
+                            # Cari nama atribut kuantitas yang sesuai pada RiskApproval
+                            qty_attr = next(
+                                (a for a in ("quantity", "qty", "order_qty", "size") if hasattr(approval, a)),
+                                None,
+                            )
+                            if qty_attr:
+                                current_qty = float(getattr(approval, qty_attr))
+                                scaled_qty = int((current_qty * verdict.risk_multiplier) / qty_step) * qty_step
+                                if scaled_qty < min_qty:
+                                    exec_status = f"REJECTED_AI_SIZE: Qty setelah {verdict.decision} di bawah min_qty"
+                                    signal_rows.append([
+                                        sig.signal_id,
+                                        sig.timestamp_utc,
+                                        sig.symbol,
+                                        sig.timeframe,
+                                        sig.current_price,
+                                        sig.prob_up,
+                                        sig.prob_down,
+                                        sig.predicted_direction,
+                                        sig.signal_strength,
+                                        sig.confidence_score,
+                                        sig.recommended_entry,
+                                        sig.stop_loss,
+                                        sig.take_profit,
+                                        sig.risk_reward,
+                                        sig.rank_score,
+                                        sig.model_version,
+                                        exec_status,
+                                    ])
+                                    continue
+                                setattr(approval, qty_attr, round(scaled_qty, 6))
+
+                            if hasattr(approval, "risk_usd"):
+                                approval.risk_usd = round(float(approval.risk_usd) * verdict.risk_multiplier, 2)
 
                         # 2. Kirim order ke Bybit & sertakan saldo terkini + alasan AI di Telegram
                         exec_res = exec_engine.execute_signal(sig, approval)

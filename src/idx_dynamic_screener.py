@@ -38,11 +38,9 @@ WIB = ZoneInfo("Asia/Jakarta")
 # Urutan prioritas model: gemini-4-hydrogen sebagai default, lalu turun ke versi di bawahnya
 GEMINI_MODEL_CHAIN = [
     "gemini-4-hydrogen",
-    "gemini-3.5-pro",
     "gemini-3.5-flash",
     "gemini-3.5-flash-lite",
     "gemini-2.5-flash",
-    "gemini-2.0-flash",
 ]
 _AVAILABLE_GEMINI_MODELS: list[str] | None = None
 
