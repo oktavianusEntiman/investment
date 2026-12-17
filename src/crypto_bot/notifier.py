@@ -81,16 +81,17 @@ class TelegramNotifier:
         entry = float(trade.get("entry_price", 0.0))
         sl = float(trade.get("stop_loss", 0.0))
         tp = float(trade.get("take_profit", 0.0))
-        risk_usd = float(trade.get("risk_usd", 0.0))
         equity = float(trade.get("current_equity", 0.0))
         ai_note = trade.get("ai_note", "PASSED")
+        qty = trade.get("qty") or trade.get("quantity") or trade.get("order_qty") or trade.get("size") or 0
+        risk_usd = float(trade.get("risk_usd") or trade.get("est_risk_usd") or trade.get("risk_amount") or 0.0)
 
         msg = (
             f"{emoji} *TRADE OPENED ({self.mode})*\n"
             f"• *OrderLinkID:* `{trade.get('order_link_id', '-')}`\n"
             f"• *Symbol:* *{trade.get('symbol', '-')}* ({side})\n"
             f"• *Entry:* `${entry:,.4f}` (Rp{entry * usd_idr:,.0f})\n"
-            f"• *Qty:* `{trade.get('qty', 0)}` | *Leverage:* `{trade.get('leverage', 1)}x`\n"
+            f"• *Qty:* `{qty}` | *Leverage:* `{trade.get('leverage', 1)}x`\n"
             f"• *Stop Loss:* `${sl:,.4f}` (Rp{sl * usd_idr:,.0f})\n"
             f"• *Take Profit:* `${tp:,.4f}` (Rp{tp * usd_idr:,.0f})\n"
             f"• *Est. Risk:* `${risk_usd:,.2f}` (Rp{risk_usd * usd_idr:,.0f})\n"
