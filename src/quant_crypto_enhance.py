@@ -2,7 +2,7 @@ from datetime import datetime, timezone
 import uuid
 from crypto_bot.ai_risk_guard import AIRiskGuard
 from crypto_bot.bybit_client import BybitV5Client
-from crypto_bot.config import UTC, TradingConfig
+from crypto_bot.config import UTC, WIB, TradingConfig
 from crypto_bot.execution_engine import ExecutionEngine
 from crypto_bot.learning_engine import LearningEngine
 from crypto_bot.market_data import (
@@ -53,11 +53,9 @@ def sync_closed_trades(
         created_ms = int(item.get("createdTime") or 0)
         updated_ms = int(item.get("updatedTime") or created_ms)
         hold_min = round(max(0.0, (updated_ms - created_ms) / 60000.0), 1)
-        closed_utc = datetime.fromtimestamp(updated_ms / 1000.0, tz=timezone.utc).strftime(
-            "%Y-%m-%d %H:%M:%S UTC"
+        closed_utc = datetime.fromtimestamp(updated_ms / 1000.0, tz=WIB).strftime("%Y-%m-%d %H:%M:%S WIB"
         )
-        opened_utc = datetime.fromtimestamp(created_ms / 1000.0, tz=timezone.utc).strftime(
-            "%Y-%m-%d %H:%M:%S UTC"
+        opened_utc = datetime.fromtimestamp(created_ms / 1000.0, tz=WIB).strftime("%Y-%m-%d %H:%M:%S WIB"
         )
 
         if net_pnl < 0:
@@ -104,7 +102,7 @@ def sync_closed_trades(
 
 
 def _build_position_rows(positions: list[dict], execution_id: str, suffix: str = "") -> list[list]:
-    ts_now = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+    ts_now = datetime.now(WIB).strftime("%Y-%m-%d %H:%M:%S WIB")
     rows = []
     for p in positions:
         sym = p.get("symbol", "")

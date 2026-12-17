@@ -163,7 +163,7 @@ class SheetsStorage:
         if not updates:
             return
         ws = self.get_ws(title)
-        now_utc = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+        now_utc = datetime.now(WIB).strftime("%Y-%m-%d %H:%M:%S WIB")
         existing_keys = ws.col_values(1)  # Termasuk header di indeks 0
 
         batch_data = []
@@ -206,7 +206,7 @@ class SheetsStorage:
     def log_system_event(
         self, execution_id: str, status: str, component: str, level: str, message: str
     ) -> None:
-        now_utc = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+        now_utc = datetime.now(WIB).strftime("%Y-%m-%d %H:%M:%S WIB")
         ws = self.get_ws("SYSTEM_LOG")
         ws.append_row(
             [execution_id, now_utc, status, component, level, message[:500]],
