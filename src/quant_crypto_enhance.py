@@ -233,6 +233,21 @@ def main() -> None:
         else:
             risk_state["trading_status"] = "ACTIVE"
             risk_state["pause_reason"] = ""
+            risk_state["last_alert_reason"] = ""
+            risk_state["last_alert_reason"] = ""
+
+
+        last_alert = risk_state.get("last_alert_reason", "")
+        if cb_tripped:
+            risk_state["trading_status"] = "PAUSED"
+            risk_state["pause_reason"] = cb_reason
+            if cb_reason != last_alert:
+                notifier.notify_risk_alert("CIRCUIT BREAKER", cb_reason, risk_state)
+                risk_state["last_alert_reason"] = cb_reason
+        else:
+            risk_state["trading_status"] = "ACTIVE"
+            risk_state["pause_reason"] = ""
+            risk_state["last_alert_reason"] = ""
 
         # 8. Eksekusi Order Demo Jika Memenuhi Syarat
         ai_guard = AIRiskGuard(cache_ttl_seconds=10800)  # Cache 3 jam untuk hemat token
