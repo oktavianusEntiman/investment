@@ -39,7 +39,13 @@ class TelegramNotifier:
             "disable_web_page_preview": True,
         }
         try:
-            self.session.post(url, json=payload, timeout=15)
+            resp = self.session.post(url, json=payload, timeout=15)
+            if resp.status_code != 200:
+                print(f"[Warning] Telegram status {resp.status_code}: {resp.text}")
+                payload.pop("parse_mode", None)
+                retry_resp = self.session.post(url, json=payload, timeout=15)
+                if retry_resp.status_code != 200:
+                    print(f"[Warning] Telegram fallback gagal {retry_resp.status_code}: {retry_resp.text}")
         except Exception as e:
             print(f"[Warning] Gagal kirim Telegram: {e}")
 
