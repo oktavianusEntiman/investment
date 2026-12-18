@@ -155,7 +155,14 @@ class SheetsStorage:
     def read_key_value_sheet(self, title: str) -> dict[str, str]:
         """Membaca worksheet bertipe Key-Value seperti RISK_STATE atau CONFIG."""
         ws = self.get_ws(title)
-        records = ws.get_all_records()
+        rows = ws.get_all_values()
+        if len(rows) < 2:
+            return {}
+        header = [h.strip() for h in rows[0]]
+        records = [
+            {header[i]: (r[i] if i < len(r) else "") for i in range(len(header)) if header[i]}
+            for r in rows[1:]
+        ]
         return {str(r["Key"]): str(r["Value"]) for r in records if r.get("Key")}
 
     def upsert_key_values(self, title: str, updates: dict[str, str]) -> None:
