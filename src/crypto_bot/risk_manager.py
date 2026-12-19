@@ -28,8 +28,9 @@ def _quantize_step(value: float, step: float, rounding=ROUND_DOWN) -> str:
 class RiskManager:
     """
     Pengendali risiko wajib sebelum setiap order:
+    - Hard filter regime (HIGH_VOL_CHOP) & counter-trend alignment
     - Position sizing berbasis risk budget (0.5% equity) & jarak SL + fee/slippage
-    - Daily loss limit (2%), Max drawdown (10%), Consecutive losses (3x)
+    - Daily loss limit (2%), Max drawdown (10%), Consecutive losses
     - Batas eksposur & korelasi (BTC/ETH/altcoin)
     - Circuit breaker menyeluruh
     """
@@ -89,6 +90,16 @@ class RiskManager:
         if signal.predicted_direction not in ("LONG", "SHORT"):
             return RiskApproval(False, f"Sinyal {signal.predicted_direction} tidak dieksekusi.")
 
+        # Defense-in-depth: Hard regime & counter-trend filter
+        if self.cfg.block_high_vol_chop and signal.market_regime == "HIGH_VOL_CHOP":
+            return RiskApproval(False, f"Regime {signal.market_regime} diblokir oleh Risk Manager.")
+
+        if self.cfg.require_trend_alignment:
+            if signal.predicted_direction == "SHORT" and signal.trend_classification == "UPTREND":
+                return RiskApproval(False, "SHORT diblokir: melawan UPTREND.")
+            if signal.predicted_direction == "LONG" and signal.trend_classification == "DOWNTREND":
+                return RiskApproval(False, "LONG diblokir: melawan DOWNTREND.")
+
         if signal.signal_id in processed_signal_ids:
             return RiskApproval(False, f"Signal {signal.signal_id} sudah pernah diproses.")
 
@@ -112,7 +123,6 @@ class RiskManager:
             if pos_dir == signal.predicted_direction:
                 same_dir_count += 1
 
-        # Batas korelasi: maksimal 2 posisi searah pada aset crypto yang berkorelasi tinggi
         if same_dir_count >= 2:
             return RiskApproval(
                 False,
@@ -144,10 +154,7 @@ class RiskManager:
         if signal.predicted_direction == "SHORT" and not (tp_f < entry_f < sl_f):
             return RiskApproval(False, "Level SL/Entry/TP SHORT tidak valid setelah pembulatan tick.")
 
-        # Risk budget dalam USD (0.5% dari equity)
         risk_budget_usd = equity * (self.cfg.risk_per_trade_pct / 100.0)
-
-        # Jarak SL efektif ditambah estimasi biaya round-trip fee & slippage
         sl_distance = abs(entry_f - sl_f)
         friction_per_unit = entry_f * (
             (2 * self.cfg.estimated_fee_rate) + (2 * self.cfg.estimated_slippage_rate)
@@ -159,7 +166,6 @@ class RiskManager:
         raw_qty = risk_budget_usd / effective_risk_per_unit
         leverage = min(self.cfg.default_leverage, self.cfg.max_leverage)
 
-        # Batasi notional berdasarkan available margin (sisakan buffer 20% untuk margin & fee)
         max_notional_by_margin = available_margin * leverage * 0.80
         if (raw_qty * entry_f) > max_notional_by_margin:
             raw_qty = max_notional_by_margin / entry_f

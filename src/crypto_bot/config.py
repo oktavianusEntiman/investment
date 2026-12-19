@@ -4,9 +4,11 @@ import socket
 import urllib3.util.connection as urllib3_cn
 from zoneinfo import ZoneInfo
 
-# Paksa IPv4 untuk mencegah ConnectionResetError di GitHub Actions
-def enforce_ipv4():
+
+def enforce_ipv4() -> None:
+    """Paksa IPv4 untuk mencegah ConnectionResetError di GitHub Actions."""
     urllib3_cn.allowed_gai_family = lambda: socket.AF_INET
+
 
 enforce_ipv4()
 
@@ -31,8 +33,12 @@ class TradingConfig:
         default_factory=lambda: os.getenv("LIVE_EXPLICIT_APPROVAL", "").strip()
     )
 
-    # Bybit Endpoints (Terisolasi)
-    bybit_demo_url: str = os.getenv("BYBIT_DEMO_URL", "https://api-demo.bybit.com").rstrip("/")
+    # Bybit Endpoints (Terisolasi, dievaluasi dinamis saat instansiasi)
+    bybit_demo_url: str = field(
+        default_factory=lambda: os.getenv(
+            "BYBIT_DEMO_URL", "https://api-demo.bybit.com"
+        ).strip().rstrip("/")
+    )
     bybit_live_url: str = "https://api.bybit.com"
 
     # Bybit Credentials (Terisolasi)
@@ -64,10 +70,20 @@ class TradingConfig:
     primary_timeframe: str = "60"      # 1h dalam format Bybit V5
     confirm_timeframe: str = "240"     # 4h dalam format Bybit V5
     kline_limit: int = 300             # Candle historis untuk fitur & inference
+    min_candles_required: int = 60     # Minimum candle valid setelah pembersihan
+    max_stale_intervals: int = 2       # Batas maksimal keterlambatan data
+
+    # HTTP / API Config
+    http_timeout_seconds: int = 15
+    http_max_retries: int = 3
 
     # Threshold AI Awal
     long_prob_threshold: float = 62.0
     short_prob_threshold: float = 38.0
+
+    # Hard Regime & Trend Filters (digunakan bertahap pada Phase ML/Signal)
+    block_high_vol_chop: bool = True
+    require_trend_alignment: bool = True
 
     # Risk Management Parameters (Awal Simulasi)
     initial_capital: float = 1000.0
@@ -92,6 +108,8 @@ class TradingConfig:
         if self.trading_mode == "BYBIT_DEMO":
             if not self.bybit_demo_api_key or not self.bybit_demo_api_secret:
                 raise ValueError("BYBIT_DEMO_API_KEY atau BYBIT_DEMO_API_SECRET belum diatur.")
+            if not self.bybit_demo_url.startswith("https://"):
+                raise ValueError(f"BYBIT_DEMO_URL harus menggunakan https:// ({self.bybit_demo_url})")
             return self.bybit_demo_url, self.bybit_demo_api_key, self.bybit_demo_api_secret
 
         if self.trading_mode == "BYBIT_LIVE":

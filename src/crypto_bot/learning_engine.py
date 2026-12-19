@@ -5,11 +5,23 @@ import pickle
 import lightgbm as lgb
 import numpy as np
 import pandas as pd
-from sklearn.metrics import accuracy_score, brier_score_loss, f1_score, precision_score, recall_score
-from .config import UTC, TradingConfig
+from sklearn.metrics import (
+    accuracy_score,
+    brier_score_loss,
+    confusion_matrix,
+    f1_score,
+    precision_score,
+    recall_score,
+    roc_auc_score,
+)
+
+from .config import UTC, WIB, TradingConfig
+from .logging_config import get_logger
 from .market_data import compute_technical_features, fetch_bybit_perpetual_klines
 from .predictor import FEATURE_COLUMNS
 from .sheets_storage import SheetsStorage
+
+logger = get_logger("crypto_bot.learning_engine")
 
 
 def _parse_float(val, default: float = 0.0) -> float:
@@ -24,12 +36,31 @@ def _parse_float(val, default: float = 0.0) -> float:
         return default
 
 
+def parse_sheet_timestamp_to_utc(raw_ts: str) -> datetime | None:
+    """
+    Mem-parsing timestamp Google Sheets baik berformat 'WIB' maupun 'UTC'
+    dan mengembalikannya sebagai datetime timezone-aware UTC.
+    """
+    if not raw_ts:
+        return None
+    text = str(raw_ts).strip()
+    is_wib = text.upper().endswith("WIB")
+    cleaned = text.replace(" WIB", "").replace(" UTC", "").strip()
+    try:
+        dt = datetime.strptime(cleaned, "%Y-%m-%d %H:%M:%S")
+        if is_wib:
+            return dt.replace(tzinfo=WIB).astimezone(timezone.utc)
+        return dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
 class LearningEngine:
     """
     Mesin evaluasi outcome sinyal & retraining LightGBM tervalidasi:
-    - Mengevaluasi sinyal historis yang sudah melewati horizon 3 jam tanpa look-ahead bias
-    - Menyerap hasil transaksi nyata (WIN & LOSS) dari TRADE_HISTORY dan SIGNAL_OUTCOME
-    - Walk-forward out-of-sample validation sebelum mempromosikan model baru
+    - Mendukung timestamp WIB maupun UTC dari Google Sheets
+    - Time-based purge 4 jam pada split multi-simbol agar bebas data leakage
+    - Evaluasi ROC-AUC, Brier Score, Confusion Matrix, dan Baseline comparison
     """
 
     def __init__(
@@ -43,7 +74,6 @@ class LearningEngine:
         self.registry_path = registry_path
 
     def evaluate_matured_signals(self, base_url: str) -> dict:
-        """Memeriksa sinyal di SIGNAL_HISTORY yang berusia >= 4 jam dan mencatat hasilnya ke SIGNAL_OUTCOME."""
         signals = self.storage.read_recent_records("SIGNAL_HISTORY", limit=300)
         existing_outcomes = {
             r.get("Signal_ID") for r in self.storage.read_recent_records("SIGNAL_OUTCOME", limit=500)
@@ -59,13 +89,10 @@ class LearningEngine:
             if not sig_id or sig_id in existing_outcomes or direction == "NEUTRAL":
                 continue
 
-            ts_str = sig.get("Timestamp_UTC", "").replace(" UTC", "")
-            try:
-                sig_time = datetime.strptime(ts_str, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
-            except ValueError:
+            sig_time = parse_sheet_timestamp_to_utc(sig.get("Timestamp_UTC", ""))
+            if sig_time is None:
                 continue
 
-            # Hanya evaluasi sinyal yang sudah matang (>= 4 jam)
             if (now_utc - sig_time).total_seconds() < 4 * 3600:
                 continue
 
@@ -119,47 +146,29 @@ class LearningEngine:
         return {"evaluated_new": inserted}
 
     def _extract_outcome_weights(self) -> dict[tuple[str, str], float]:
-        """
-        Memetakan pasangan (Symbol, Jam_UTC) dari TRADE_HISTORY & SIGNAL_OUTCOME
-        ke bobot pembelajaran: WIN -> 2.5x, LOSS -> 3.0x (TRADE_HISTORY aktual diprioritaskan).
-        """
         weight_map: dict[tuple[str, str], float] = {}
 
-        # 1. Baca seluruh hasil evaluasi sinyal matang di SIGNAL_OUTCOME (WIN & LOSS)
         outcomes = self.storage.read_recent_records("SIGNAL_OUTCOME", limit=500)
         for out in outcomes:
             sym = str(out.get("Symbol", "")).strip()
             label = str(out.get("Outcome", "")).strip().upper()
-            ts_str = str(out.get("Timestamp_UTC", "")).replace(" UTC", "").strip()
-            if sym and label in ("WIN", "LOSS") and ts_str:
-                try:
-                    dt = datetime.strptime(ts_str, "%Y-%m-%d %H:%M:%S")
-                    key = (sym, dt.strftime("%Y-%m-%d %H:00"))
-                    weight_map[key] = 2.5 if label == "WIN" else 3.0
-                except ValueError:
-                    pass
+            dt_utc = parse_sheet_timestamp_to_utc(out.get("Timestamp_UTC", ""))
+            if sym and label in ("WIN", "LOSS") and dt_utc is not None:
+                key = (sym, dt_utc.strftime("%Y-%m-%d %H:00"))
+                weight_map[key] = 2.5 if label == "WIN" else 3.0
 
-        # 2. Baca transaksi tertutup aktual di TRADE_HISTORY (menimpa SIGNAL_OUTCOME jika ada)
         trades = self.storage.read_recent_records("TRADE_HISTORY", limit=500)
         for tr in trades:
             sym = str(tr.get("Symbol", "")).strip()
             net_pnl = _parse_float(tr.get("Net_PnL"), 0.0)
-            opened_str = str(tr.get("Opened_At_UTC", "")).replace(" UTC", "").strip()
-            if sym and net_pnl != 0.0 and opened_str:
-                try:
-                    dt = datetime.strptime(opened_str, "%Y-%m-%d %H:%M:%S")
-                    key = (sym, dt.strftime("%Y-%m-%d %H:00"))
-                    weight_map[key] = 2.5 if net_pnl > 0 else 3.0
-                except ValueError:
-                    pass
+            dt_utc = parse_sheet_timestamp_to_utc(tr.get("Opened_At_UTC", ""))
+            if sym and net_pnl != 0.0 and dt_utc is not None:
+                key = (sym, dt_utc.strftime("%Y-%m-%d %H:00"))
+                weight_map[key] = 2.5 if net_pnl > 0 else 3.0
 
         return weight_map
 
     def run_walk_forward_retraining(self, base_url: str, execution_id: str) -> dict:
-        """
-        Melatih candidate model LightGBM menggunakan gabungan data historis watchlist
-        + pembobotan simetris untuk pola yang terbukti WIN (2.5x) dan LOSS (3.0x).
-        """
         outcome_weights = self._extract_outcome_weights()
         frames: list[pd.DataFrame] = []
 
@@ -168,7 +177,7 @@ class LearningEngine:
             df_4h, _ = fetch_bybit_perpetual_klines(base_url, sym, interval="240", limit=400)
             if df_1h is not None and len(df_1h) >= 200:
                 feat = compute_technical_features(df_1h, df_4h)
-                feat = feat.iloc[:-3].dropna(subset=FEATURE_COLUMNS + ["target"]).copy()
+                feat = feat.dropna(subset=FEATURE_COLUMNS + ["target"]).copy()
                 feat["symbol"] = sym
                 feat["hour_key"] = pd.to_datetime(feat["timestamp_utc"]).dt.strftime("%Y-%m-%d %H:00")
                 feat["sample_weight"] = feat.apply(
@@ -184,10 +193,16 @@ class LearningEngine:
         if len(full_df) < 600:
             return {"status": "SKIPPED", "reason": f"Total sampel ({len(full_df)}) < 600."}
 
-        # Time-series split 80% train / 20% out-of-sample test dengan purge 6 baris
-        split_idx = int(len(full_df) * 0.8)
-        train_df = full_df.iloc[: split_idx - 6]
-        test_df = full_df.iloc[split_idx:]
+        # Chronological split 80/20 dengan time-based purge 4 jam (bebas bocor antar simbol)
+        unique_ts = sorted(full_df["timestamp_utc"].unique())
+        split_ts = unique_ts[int(len(unique_ts) * 0.8)]
+        purge_cutoff = split_ts - pd.Timedelta(hours=4)
+
+        train_df = full_df[full_df["timestamp_utc"] <= purge_cutoff]
+        test_df = full_df[full_df["timestamp_utc"] >= split_ts]
+
+        if len(train_df) < 400 or len(test_df) < 100 or test_df["target"].nunique() < 2:
+            return {"status": "SKIPPED", "reason": "Split train/test tidak mencukupi atau hanya 1 kelas."}
 
         X_train, y_train = train_df[FEATURE_COLUMNS], train_df["target"].astype(int)
         w_train = train_df["sample_weight"].values
@@ -211,10 +226,13 @@ class LearningEngine:
         preds = (probs >= 0.5).astype(int)
 
         acc = round(float(accuracy_score(y_test, preds)), 4)
+        baseline_acc = round(float(max(y_test.mean(), 1.0 - y_test.mean())), 4)
         prec = round(float(precision_score(y_test, preds, zero_division=0)), 4)
         rec = round(float(recall_score(y_test, preds, zero_division=0)), 4)
         f1 = round(float(f1_score(y_test, preds, zero_division=0)), 4)
         brier = round(float(brier_score_loss(y_test, probs)), 4)
+        roc_auc = round(float(roc_auc_score(y_test, probs)), 4)
+        cm = confusion_matrix(y_test, preds).tolist()
 
         high_conf_mask = (probs >= 0.62) | (probs <= 0.38)
         if high_conf_mask.sum() >= 10:
@@ -226,12 +244,12 @@ class LearningEngine:
             win_rate = acc
             expectancy = -1.0
 
-        now_utc = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+        now_wib = datetime.now(WIB).strftime("%Y-%m-%d %H:%M:%S WIB")
         version_tag = f"lgbm-v{datetime.now(UTC).strftime('%Y%m%d.%H%M')}"
         os.makedirs("models", exist_ok=True)
         artifact_path = f"models/{version_tag}.pkl"
 
-        promote = (brier < 0.255) and (acc >= 0.52) and (expectancy > 0.0)
+        promote = (brier < 0.255) and (acc >= 0.52) and (roc_auc >= 0.52) and (expectancy > 0.0)
         status = "PROMOTED_ACTIVE" if promote else "REJECTED_CANDIDATE"
 
         with open(artifact_path, "wb") as f:
@@ -250,10 +268,13 @@ class LearningEngine:
         loss_learned_count = int((full_df["sample_weight"] == 3.0).sum())
         metrics = {
             "accuracy": acc,
+            "baseline_accuracy": baseline_acc,
             "precision": prec,
             "recall": rec,
             "f1_score": f1,
+            "roc_auc": roc_auc,
             "brier_score": brier,
+            "confusion_matrix": cm,
             "high_conf_win_rate": round(win_rate, 4),
             "expectancy_r": expectancy,
             "win_patterns_weighted": win_learned_count,
@@ -261,7 +282,7 @@ class LearningEngine:
         }
         registry["models"][version_tag] = {
             "artifact_path": artifact_path,
-            "trained_at_utc": now_utc,
+            "trained_at_utc": now_wib,
             "samples": len(full_df),
             "metrics": metrics,
             "status": status,
@@ -274,7 +295,7 @@ class LearningEngine:
             [[
                 version_tag,
                 version_tag,
-                now_utc,
+                now_wib,
                 f"{full_df['timestamp_utc'].iloc[0]} -> {full_df['timestamp_utc'].iloc[-1]}",
                 len(full_df),
                 json.dumps(metrics),
@@ -287,14 +308,17 @@ class LearningEngine:
             "LEARNING_LOG",
             [[
                 execution_id,
-                now_utc,
+                now_wib,
                 len(full_df),
                 json.dumps(metrics),
                 status,
-                f"Lolos validasi (learned {win_learned_count} WIN & {loss_learned_count} LOSS patterns)" if promote else "Belum melampaui ambang validasi",
+                f"Lolos validasi (learned {win_learned_count} WIN & {loss_learned_count} LOSS patterns)"
+                if promote
+                else "Belum melampaui ambang validasi (ROC-AUC / Brier / Expectancy)",
             ]],
             id_col_index=0,
         )
+        logger.info("Retraining selesai: %s | status=%s | metrics=%s", version_tag, status, metrics)
         return {
             "status": status,
             "version": version_tag,

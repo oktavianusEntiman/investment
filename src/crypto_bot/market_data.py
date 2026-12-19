@@ -2,30 +2,141 @@ from datetime import datetime, timezone
 import numpy as np
 import pandas as pd
 import requests
-from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
-from .config import UTC, enforce_ipv4
+
+from .config import enforce_ipv4
+from .logging_config import get_logger
+from .retry import create_retry_session
 
 enforce_ipv4()
+logger = get_logger("crypto_bot.market_data")
+
+_SESSION: requests.Session | None = None
 
 
-def _create_session() -> requests.Session:
-    session = requests.Session()
-    retries = Retry(total=3, backoff_factor=1.2, status_forcelist=[429, 500, 502, 503, 504])
-    session.mount("https://", HTTPAdapter(max_retries=retries))
-    return session
+def _get_session() -> requests.Session:
+    global _SESSION
+    if _SESSION is None:
+        _SESSION = create_retry_session(total_retries=3, backoff_factor=1.2)
+    return _SESSION
 
 
 def get_usd_to_idr() -> float:
-    """Mengambil kurs USD ke IDR terkini dengan fallback."""
+    """Mengambil kurs USD ke IDR terkini dengan fallback terlog."""
+    fallback_rate = 16200.0
     try:
-        resp = _create_session().get("https://open.er-api.com/v6/latest/USD", timeout=10).json()
-        rate = resp.get("rates", {}).get("IDR")
-        if rate:
+        resp = _get_session().get("https://open.er-api.com/v6/latest/USD", timeout=10)
+        resp.raise_for_status()
+        data = resp.json()
+        rate = data.get("rates", {}).get("IDR")
+        if rate and float(rate) > 0:
             return float(rate)
-    except Exception:
-        pass
-    return 16200.0
+        logger.warning("Kurs IDR tidak ditemukan pada response API, memakai fallback %.0f", fallback_rate)
+    except Exception as exc:
+        logger.warning("Gagal mengambil kurs USD/IDR (%s), memakai fallback %.0f", exc, fallback_rate)
+    return fallback_rate
+
+
+def validate_ohlcv_dataframe(
+    df: pd.DataFrame,
+    symbol: str,
+    interval: str,
+    min_candles: int = 60,
+    max_stale_intervals: int = 2,
+    now_ms: int | None = None,
+) -> tuple[pd.DataFrame | None, str | None, dict]:
+    """
+    Validasi ketat OHLCV:
+    - Konversi numerik & buang NaN
+    - Hapus duplicate timestamp
+    - Hapus incomplete candle (waktu tutup > now_ms)
+    - Validasi konsistensi harga (high >= low, high >= open/close, low <= open/close, close > 0, volume >= 0)
+    - Deteksi missing candle (gap > interval_ms)
+    - Validasi stale data (tertinggal > max_stale_intervals)
+    """
+    quality = {
+        "symbol": symbol,
+        "interval": interval,
+        "duplicates_removed": 0,
+        "invalid_ohlc_removed": 0,
+        "incomplete_removed": 0,
+        "gap_count": 0,
+        "volume_available": True,
+        "status": "OK",
+    }
+
+    if df is None or df.empty:
+        quality["status"] = "EMPTY"
+        return None, f"Data candle {symbol} ({interval}) kosong.", quality
+
+    clean = df.copy()
+    clean["start_ms"] = pd.to_numeric(clean["start_ms"], errors="coerce")
+    for col in ["open", "high", "low", "close", "volume", "turnover"]:
+        if col in clean.columns:
+            clean[col] = pd.to_numeric(clean[col], errors="coerce")
+
+    clean = clean.dropna(subset=["start_ms", "open", "high", "low", "close"])
+
+    before_dup = len(clean)
+    clean = clean.drop_duplicates(subset=["start_ms"]).sort_values("start_ms").reset_index(drop=True)
+    quality["duplicates_removed"] = before_dup - len(clean)
+
+    # Validasi integritas OHLC & volume non-negatif
+    valid_ohlc = (
+        (clean["open"] > 0)
+        & (clean["high"] > 0)
+        & (clean["low"] > 0)
+        & (clean["close"] > 0)
+        & (clean["high"] >= clean["low"])
+        & (clean["high"] >= clean[["open", "close"]].max(axis=1))
+        & (clean["low"] <= clean[["open", "close"]].min(axis=1))
+    )
+    if "volume" in clean.columns:
+        valid_ohlc = valid_ohlc & (clean["volume"].fillna(-1) >= 0)
+        quality["volume_available"] = bool((clean["volume"] > 0).any())
+    else:
+        quality["volume_available"] = False
+
+    before_ohlc = len(clean)
+    clean = clean[valid_ohlc].reset_index(drop=True)
+    quality["invalid_ohlc_removed"] = before_ohlc - len(clean)
+
+    if quality["invalid_ohlc_removed"] > 0:
+        logger.warning(
+            "%s (%s): %d candle OHLC tidak valid dibuang.",
+            symbol,
+            interval,
+            quality["invalid_ohlc_removed"],
+        )
+
+    clean["timestamp_utc"] = pd.to_datetime(clean["start_ms"], unit="ms", utc=True)
+
+    # Buang incomplete candle
+    interval_ms = int(interval) * 60 * 1000
+    if now_ms is None:
+        now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+
+    before_inc = len(clean)
+    clean = clean[(clean["start_ms"] + interval_ms) <= now_ms].reset_index(drop=True)
+    quality["incomplete_removed"] = before_inc - len(clean)
+
+    if len(clean) < min_candles:
+        quality["status"] = "INSUFFICIENT"
+        return None, f"Completed candle {symbol} ({interval}) kurang dari {min_candles} bar ({len(clean)}).", quality
+
+    # Deteksi gap / missing candles
+    diffs = clean["start_ms"].diff().dropna()
+    gap_count = int((diffs > interval_ms).sum())
+    quality["gap_count"] = gap_count
+    if gap_count > 0:
+        logger.warning("%s (%s): terdeteksi %d gap/missing candle pada histori.", symbol, interval, gap_count)
+
+    # Validasi stale data
+    last_close_ms = int(clean.iloc[-1]["start_ms"]) + interval_ms
+    if (now_ms - last_close_ms) > (max_stale_intervals * interval_ms):
+        quality["status"] = "STALE"
+        return None, f"Stale data terdeteksi pada {symbol} ({interval}): tertinggal > {max_stale_intervals} interval.", quality
+
+    return clean, None, quality
 
 
 def fetch_bybit_perpetual_klines(
@@ -35,11 +146,10 @@ def fetch_bybit_perpetual_klines(
     limit: int = 300,
 ) -> tuple[pd.DataFrame | None, str | None]:
     """
-    Mengambil data OHLCV USDT Perpetual langsung dari Bybit V5 (/v5/market/kline)
-    agar 100% konsisten dengan instrumen eksekusi.
-    Membuang candle terakhir yang belum close agar tidak ada look-ahead bias.
+    Mengambil data OHLCV USDT Perpetual asli langsung dari Bybit V5 (/v5/market/kline).
+    Catatan: Volume dan turnover berasal langsung dari market Perpetual Bybit (real volume).
     """
-    url = f"{base_url}/v5/market/kline"
+    url = f"{base_url.rstrip('/')}/v5/market/kline"
     params = {
         "category": "linear",
         "symbol": symbol,
@@ -48,50 +158,47 @@ def fetch_bybit_perpetual_klines(
     }
 
     try:
-        resp = _create_session().get(url, params=params, timeout=15).json()
+        http_resp = _get_session().get(url, params=params, timeout=15)
+        if http_resp.status_code != 200:
+            return None, f"Bybit HTTP Error {http_resp.status_code} saat fetch kline {symbol}"
+
+        resp = http_resp.json()
         if resp.get("retCode") != 0:
             return None, f"Bybit Kline Error ({resp.get('retCode')}): {resp.get('retMsg')}"
 
         raw_list = resp.get("result", {}).get("list", [])
         if not raw_list or len(raw_list) < 60:
-            return None, f"Data candle {symbol} ({interval}) tidak mencukupi."
+            return None, f"Data candle {symbol} ({interval}) tidak mencukupi ({len(raw_list)})."
 
-        # Bybit mengembalikan urutan terbaru -> terlama: [startTime, open, high, low, close, volume, turnover]
         df = pd.DataFrame(
             raw_list,
             columns=["start_ms", "open", "high", "low", "close", "volume", "turnover"],
         )
-        df["start_ms"] = pd.to_numeric(df["start_ms"], errors="coerce")
-        for col in ["open", "high", "low", "close", "volume", "turnover"]:
-            df[col] = pd.to_numeric(df[col], errors="coerce")
+        clean_df, err, _quality = validate_ohlcv_dataframe(
+            df=df,
+            symbol=symbol,
+            interval=interval,
+            min_candles=60,
+            max_stale_intervals=2,
+        )
+        return clean_df, err
 
-        df = df.dropna(subset=["start_ms", "open", "high", "low", "close"])
-        df = df.drop_duplicates(subset=["start_ms"]).sort_values("start_ms").reset_index(drop=True)
-        df["timestamp_utc"] = pd.to_datetime(df["start_ms"], unit="ms", utc=True)
-
-        # Validasi completed candle: buang candle yang waktu tutupnya > waktu sekarang UTC
-        interval_ms = int(interval) * 60 * 1000
-        now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-        df = df[(df["start_ms"] + interval_ms) <= now_ms].reset_index(drop=True)
-
-        if len(df) < 60:
-            return None, f"Completed candle {symbol} kurang dari 60 bar."
-
-        # Validasi stale data: candle close terakhir tidak boleh tertinggal > 2x interval
-        last_close_ms = int(df.iloc[-1]["start_ms"]) + interval_ms
-        if (now_ms - last_close_ms) > (2 * interval_ms):
-            return None, f"Stale data terdeteksi pada {symbol} (tertinggal > 2 interval)."
-
-        return df, None
-
-    except Exception as e:
-        return None, f"Exception fetch_bybit_perpetual_klines({symbol}): {str(e)}"
+    except requests.RequestException as exc:
+        logger.error("Network error fetch_bybit_perpetual_klines(%s): %s", symbol, exc)
+        return None, f"Network error fetch_bybit_perpetual_klines({symbol}): {exc}"
+    except Exception as exc:
+        logger.error("Exception fetch_bybit_perpetual_klines(%s): %s", symbol, exc)
+        return None, f"Exception fetch_bybit_perpetual_klines({symbol}): {exc}"
 
 
 def compute_technical_features(df_1h: pd.DataFrame, df_4h: pd.DataFrame | None = None) -> pd.DataFrame:
     """
     Menghitung indikator teknikal (EMA 9/21, RSI 14, MACD, Momentum, ATR 14, Bollinger Bands,
-    Volume, Support/Resistance, Regime) serta konfirmasi Multi-Timeframe 4h tanpa look-ahead bias.
+    Volume, Support/Resistance) serta konfirmasi Multi-Timeframe 4h tanpa look-ahead bias.
+
+    PERBAIKAN PENTING:
+    Target training (3 candle ke depan) diberi nilai NaN untuk 3 baris terakhir agar tidak
+    diam-diam terkonversi menjadi 0 (DOWN).
     """
     data = df_1h.copy()
 
@@ -155,7 +262,6 @@ def compute_technical_features(df_1h: pd.DataFrame, df_4h: pd.DataFrame | None =
         htf["htf_ema9"] = htf["close"].ewm(span=9, adjust=False).mean()
         htf["htf_ema21"] = htf["close"].ewm(span=21, adjust=False).mean()
         htf["htf_trend"] = (htf["htf_ema9"] - htf["htf_ema21"]) / (htf["htf_ema21"] + 1e-9)
-        # Waktu tutup candle 4h = start_ms + 4 jam
         htf["htf_close_time"] = htf["timestamp_utc"] + pd.Timedelta(hours=4)
         data["bar_close_time"] = data["timestamp_utc"] + pd.Timedelta(hours=1)
 
@@ -171,6 +277,11 @@ def compute_technical_features(df_1h: pd.DataFrame, df_4h: pd.DataFrame | None =
     else:
         data["htf_4h_trend"] = 0.0
 
-    # Target Training: Return 3 jam ke depan lebih tinggi dari close saat ini
-    data["target"] = (data["close"].shift(-3) > data["close"]).astype(int)
+    # Target Training: Return 3 jam ke depan lebih tinggi dari close saat ini (NaN untuk 3 baris terakhir)
+    future_close = data["close"].shift(-3)
+    data["target"] = np.where(
+        future_close.notna(),
+        (future_close > data["close"]).astype(float),
+        np.nan,
+    )
     return data

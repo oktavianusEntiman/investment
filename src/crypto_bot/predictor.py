@@ -6,7 +6,11 @@ import pickle
 import lightgbm as lgb
 import numpy as np
 import pandas as pd
+
 from .config import UTC, TradingConfig
+from .logging_config import get_logger
+
+logger = get_logger("crypto_bot.predictor")
 
 FEATURE_COLUMNS: list[str] = [
     "ret_1",
@@ -55,7 +59,8 @@ class SignalPrediction:
 class CryptoPredictor:
     """
     Mesin prediksi LightGBM & Crypto Ranking.
-    Mengutamakan model tervalidasi dari models/registry.json untuk stabilitas sinyal.
+    Mengutamakan model tervalidasi dari models/registry.json serta menerapkan
+    Hard Regime & Trend Alignment filter agar tidak melawan tren utama / masuk di chop.
     """
 
     def __init__(self, cfg: TradingConfig, registry_path: str = "models/registry.json"):
@@ -79,8 +84,8 @@ class CryptoPredictor:
                 with open(artifact_path, "rb") as mf:
                     self.active_model = pickle.load(mf)
                 self.model_version = active_ver
-        except Exception as e:
-            print(f"[Warning] Gagal memuat model dari registry ({e}), gunakan baseline terkalibrasi.")
+        except Exception as exc:
+            logger.warning("Gagal memuat model dari registry (%s), gunakan baseline fallback.", exc)
 
     def _classify_regime(self, row: pd.Series) -> tuple[str, str]:
         ema_cross = float(row["ema_cross"])
@@ -119,7 +124,6 @@ class CryptoPredictor:
             prob_up = float(self.active_model.predict_proba(X_latest)[0][1]) * 100.0
             version_used = self.model_version
         else:
-            # Fallback baseline (membuang 3 baris terakhir yang targetnya belum matang)
             train_df = clean_df.iloc[:-3].dropna(subset=FEATURE_COLUMNS + ["target"])
             if len(train_df) < 50 or train_df["target"].nunique() < 2:
                 return None
@@ -144,14 +148,26 @@ class CryptoPredictor:
         atr = float(latest["atr_14"])
         rsi = float(latest["rsi_14"])
         vol_ratio = float(latest["vol_ratio"])
-
-        # Konfirmasi tren 4h: cegah counter-trend ekstrem pada regime chop
         htf_trend = float(latest["htf_4h_trend"])
-        if prob_up >= self.cfg.long_prob_threshold and htf_trend >= -0.005:
+
+        # Hard Regime & Trend Filter
+        is_chop_blocked = self.cfg.block_high_vol_chop and market_regime == "HIGH_VOL_CHOP"
+        allow_long = htf_trend >= -0.005 and (
+            not self.cfg.require_trend_alignment or trend_class != "DOWNTREND"
+        )
+        allow_short = htf_trend <= 0.005 and (
+            not self.cfg.require_trend_alignment or trend_class != "UPTREND"
+        )
+
+        if is_chop_blocked:
+            direction = "NEUTRAL"
+            sl = close_price - (1.2 * atr)
+            tp = close_price + (2.0 * atr)
+        elif prob_up >= self.cfg.long_prob_threshold and allow_long:
             direction = "LONG"
             sl = close_price - (1.2 * atr)
             tp = close_price + (2.0 * atr)
-        elif prob_up <= self.cfg.short_prob_threshold and htf_trend <= 0.005:
+        elif prob_up <= self.cfg.short_prob_threshold and allow_short:
             direction = "SHORT"
             sl = close_price + (1.2 * atr)
             tp = close_price - (2.0 * atr)
@@ -173,7 +189,6 @@ class CryptoPredictor:
         else:
             strength = "WEAK"
 
-        # Ranking komposit: bukan hanya probability, tetapi juga likuiditas & regime
         regime_bonus = 10.0 if market_regime in ("TRENDING_LOW_VOL", "TRENDING_HIGH_VOL") else -5.0
         vol_bonus = min(15.0, max(-5.0, (vol_ratio - 1.0) * 10.0))
         rank_score = round((confidence * 0.55) + (rr_ratio * 10.0) + regime_bonus + vol_bonus, 2)
