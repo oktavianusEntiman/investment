@@ -2,70 +2,74 @@ from datetime import datetime
 import json
 from google.oauth2.service_account import Credentials
 import gspread
-from .config import UTC, WIB
+
+from .config import WIB
+from .logging_config import get_logger
+
+logger = get_logger("crypto_bot.sheets_storage")
 
 WORKSHEET_SCHEMAS: dict[str, list[str]] = {
     "CONFIG": ["Key", "Value", "Description", "Updated_At_UTC"],
     "MARKET_DATA": [
         "Timestamp_UTC", "Symbol", "Timeframe", "Open", "High", "Low", "Close",
         "Volume", "EMA_9", "EMA_21", "RSI_14", "MACD", "ATR_14", "BB_Width",
-        "Volatility_Pct", "Trend_Class", "Market_Regime"
+        "Volatility_Pct", "Trend_Class", "Market_Regime",
     ],
     "SIGNAL_HISTORY": [
         "Signal_ID", "Timestamp_UTC", "Symbol", "Timeframe", "Current_Price",
         "AI_Prob_Up", "AI_Prob_Down", "Predicted_Direction", "Signal_Strength",
         "Confidence", "Entry_Price", "Stop_Loss", "Take_Profit", "Risk_Reward",
-        "Rank_Score", "Model_Version", "Executed_Status"
+        "Rank_Score", "Model_Version", "Executed_Status",
     ],
     "ORDER_HISTORY": [
         "Order_ID", "Order_Link_ID", "Signal_ID", "Symbol", "Side", "Order_Type",
-        "Quantity", "Price", "Stop_Loss", "Take_Profit", "Status", "Timestamp_UTC"
+        "Quantity", "Price", "Stop_Loss", "Take_Profit", "Status", "Timestamp_UTC",
     ],
     "TRADE_HISTORY": [
         "Trade_ID", "Order_Link_ID", "Symbol", "Direction", "Entry_Price",
         "Exit_Price", "Quantity", "Leverage", "Stop_Loss", "Take_Profit",
         "Fees", "Gross_PnL", "Net_PnL", "Holding_Duration_Min", "Closing_Reason",
-        "Opened_At_UTC", "Closed_At_UTC"
+        "Opened_At_UTC", "Closed_At_UTC",
     ],
     "POSITION_HISTORY": [
         "Snapshot_ID", "Timestamp_UTC", "Symbol", "Direction", "Status",
         "Entry_Price", "Mark_Price", "Quantity", "Unrealized_PnL",
-        "Realized_PnL", "Leverage", "Stop_Loss", "Take_Profit", "Protected"
+        "Realized_PnL", "Leverage", "Stop_Loss", "Take_Profit", "Protected",
     ],
     "DAILY_PERFORMANCE": [
         "Date_UTC", "Starting_Equity", "Ending_Equity", "Daily_PnL",
         "Daily_PnL_Pct", "Total_Trades", "Win_Rate", "Profit_Factor",
-        "Avg_Win", "Avg_Loss", "Max_Drawdown_Pct"
+        "Avg_Win", "Avg_Loss", "Max_Drawdown_Pct",
     ],
     "RISK_STATE": ["Key", "Value", "Updated_At_UTC"],
     "SIGNAL_OUTCOME": [
         "Signal_ID", "Symbol", "Timestamp_UTC", "Predicted_Direction",
         "Entry_Price", "Actual_Price_Horizon", "Actual_Direction",
-        "TP_Reached", "SL_Reached", "Prediction_Correct", "Outcome_Label"
+        "TP_Reached", "SL_Reached", "Prediction_Correct", "Outcome_Label",
     ],
     "AI_PERFORMANCE": [
         "Eval_Timestamp_UTC", "Model_Version", "Sample_Count", "Accuracy",
         "Precision", "Recall", "F1_Score", "Brier_Score", "Win_Rate",
-        "Profit_Factor", "Expectancy"
+        "Profit_Factor", "Expectancy",
     ],
     "MODEL_REGISTRY": [
         "Model_ID", "Model_Version", "Training_Date_UTC", "Dataset_Period",
         "Num_Samples", "Validation_Metrics_JSON", "Hyperparameters_JSON",
-        "Model_Status"
+        "Model_Status",
     ],
     "LEARNING_LOG": [
         "Execution_ID", "Timestamp_UTC", "Dataset_Size", "Evaluation_Summary",
-        "Action", "Reason"
+        "Action", "Reason",
     ],
     "SYSTEM_LOG": [
         "Execution_ID", "Timestamp_UTC", "Workflow_Status", "Component",
-        "Level", "Message"
+        "Level", "Message",
     ],
 }
 
 
 class SheetsStorage:
-    """Manajemen penyimpanan terpusat Google Sheets dengan proteksi quota & duplikasi."""
+    """Manajemen penyimpanan terpusat Google Sheets dengan range lock A:C & proteksi duplikasi."""
 
     def __init__(self, gcp_sa_key: str, gsheet_id: str):
         if not gcp_sa_key or not gsheet_id:
@@ -113,8 +117,8 @@ class SheetsStorage:
             try:
                 ws = self.get_ws(target_tab)
                 col_keys = [k.strip() for k in ws.col_values(1)]
-            except Exception as e:
-                print(f"[Warning] Gagal membaca key dropdown {target_tab}: {e}")
+            except Exception as exc:
+                logger.warning("Gagal membaca key dropdown %s: %s", target_tab, exc)
                 continue
 
             for key_name, allowed_values in key_options.items():
@@ -144,8 +148,8 @@ class SheetsStorage:
         if requests_payload:
             try:
                 self.spreadsheet.batch_update({"requests": requests_payload})
-            except Exception as e:
-                print(f"[Warning] Gagal memasang dropdown Google Sheets: {e}")
+            except Exception as exc:
+                logger.warning("Gagal memasang dropdown Google Sheets: %s", exc)
 
     def get_ws(self, title: str) -> gspread.Worksheet:
         if title not in self._ws_cache:
@@ -153,7 +157,7 @@ class SheetsStorage:
         return self._ws_cache[title]
 
     def read_key_value_sheet(self, title: str) -> dict[str, str]:
-        """Membaca worksheet bertipe Key-Value seperti RISK_STATE atau CONFIG."""
+        """Membaca worksheet bertipe Key-Value (RISK_STATE / CONFIG) sambil mengabaikan header kosong."""
         ws = self.get_ws(title)
         rows = ws.get_all_values()
         if len(rows) < 2:
@@ -163,59 +167,84 @@ class SheetsStorage:
             {header[i]: (r[i] if i < len(r) else "") for i in range(len(header)) if header[i]}
             for r in rows[1:]
         ]
-        return {str(r["Key"]): str(r["Value"]) for r in records if r.get("Key")}
+        return {str(r["Key"]).strip(): str(r["Value"]) for r in records if r.get("Key")}
 
     def upsert_key_values(self, title: str, updates: dict[str, str]) -> None:
-        """Batch upsert untuk meminimalkan jumlah API write calls."""
+        """
+        Batch upsert dengan penguncian range kolom eksplisit (A:C untuk RISK_STATE, A:D untuk CONFIG)
+        agar tidak pernah bergeser kolom akibat sel kosong atau karakter nyasar.
+        """
         if not updates:
             return
         ws = self.get_ws(title)
-        now_utc = datetime.now(WIB).strftime("%Y-%m-%d %H:%M:%S WIB")
-        existing_keys = ws.col_values(1)  # Termasuk header di indeks 0
+        now_wib = datetime.now(WIB).strftime("%Y-%m-%d %H:%M:%S WIB")
+        existing_keys = [k.strip() for k in ws.col_values(1)]
 
-        batch_data = []
-        new_rows = []
+        is_config = title == "CONFIG"
+        batch_data: list[dict] = []
+        next_row = max(2, len(existing_keys) + 1)
+
         for k, v in updates.items():
-            if k in existing_keys:
-                row_idx = existing_keys.index(k) + 1
-                batch_data.append({"range": f"B{row_idx}:C{row_idx}", "values": [[str(v), now_utc]]})
+            key_str = str(k).strip()
+            val_str = str(v)
+            if key_str in existing_keys:
+                row_idx = existing_keys.index(key_str) + 1
+                if is_config:
+                    # Jaga kolom C (Description) tetap utuh
+                    batch_data.append({"range": f"B{row_idx}", "values": [[val_str]]})
+                    batch_data.append({"range": f"D{row_idx}", "values": [[now_wib]]})
+                else:
+                    batch_data.append({"range": f"B{row_idx}:C{row_idx}", "values": [[val_str, now_wib]]})
             else:
-                new_rows.append([str(k), str(v), now_utc])
+                if is_config:
+                    batch_data.append({
+                        "range": f"A{next_row}:D{next_row}",
+                        "values": [[key_str, val_str, "", now_wib]],
+                    })
+                else:
+                    batch_data.append({
+                        "range": f"A{next_row}:C{next_row}",
+                        "values": [[key_str, val_str, now_wib]],
+                    })
+                existing_keys.append(key_str)
+                next_row += 1
 
         if batch_data:
             ws.batch_update(batch_data, value_input_option="RAW")
-        if new_rows:
-            ws.append_rows(new_rows, value_input_option="RAW")
         if title in ("RISK_STATE", "CONFIG"):
             self.apply_master_dropdowns()
 
     def append_unique_rows(self, title: str, rows: list[list], id_col_index: int = 0) -> int:
-        """Menambahkan banyak baris sekaligus sambil mencegah duplikasi berdasarkan kolom ID."""
+        """Menambahkan banyak baris sekaligus dengan table_range='A1' dan anti-duplikasi ID."""
         if not rows:
             return 0
         ws = self.get_ws(title)
         existing_ids = set(ws.col_values(id_col_index + 1)[1:])
         filtered = [r for r in rows if str(r[id_col_index]) not in existing_ids]
         if filtered:
-            ws.append_rows(filtered, value_input_option="RAW")
+            ws.append_rows(filtered, value_input_option="RAW", table_range="A1")
         return len(filtered)
 
     def read_recent_records(self, title: str, limit: int = 200) -> list[dict]:
-        """Mengambil N baris terakhir tanpa membaca seluruh sheet jika berukuran besar."""
+        """Mengambil N baris terakhir tanpa membaca kolom header kosong."""
         ws = self.get_ws(title)
         all_values = ws.get_all_values()
         if len(all_values) <= 1:
             return []
-        headers = all_values[0]
+        headers = [h.strip() for h in all_values[0]]
         data_rows = all_values[1:][-limit:]
-        return [dict(zip(headers, row)) for row in data_rows]
+        return [
+            {headers[i]: (row[i] if i < len(row) else "") for i in range(len(headers)) if headers[i]}
+            for row in data_rows
+        ]
 
     def log_system_event(
         self, execution_id: str, status: str, component: str, level: str, message: str
     ) -> None:
-        now_utc = datetime.now(WIB).strftime("%Y-%m-%d %H:%M:%S WIB")
+        now_wib = datetime.now(WIB).strftime("%Y-%m-%d %H:%M:%S WIB")
         ws = self.get_ws("SYSTEM_LOG")
         ws.append_row(
-            [execution_id, now_utc, status, component, level, message[:500]],
+            [execution_id, now_wib, status, component, level, message[:500]],
             value_input_option="RAW",
+            table_range="A1",
         )

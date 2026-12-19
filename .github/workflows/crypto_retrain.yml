@@ -6,6 +6,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: ai-quant-crypto-retrain
+  cancel-in-progress: false
+
 jobs:
   retrain-model:
     runs-on: ubuntu-latest
