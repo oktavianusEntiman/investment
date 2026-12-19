@@ -33,6 +33,35 @@
         "loss_patterns_weighted": 4
       },
       "status": "PROMOTED_ACTIVE"
+    },
+    "lgbm-v20261219.1115": {
+      "artifact_path": "models/lgbm-v20261219.1115.pkl",
+      "trained_at_utc": "2026-12-19 18:15:48 WIB",
+      "samples": 4865,
+      "metrics": {
+        "accuracy": 0.5128,
+        "baseline_accuracy": 0.5477,
+        "precision": 0.6277,
+        "recall": 0.2715,
+        "f1_score": 0.3791,
+        "roc_auc": 0.4955,
+        "brier_score": 0.2712,
+        "confusion_matrix": [
+          [
+            355,
+            86
+          ],
+          [
+            389,
+            145
+          ]
+        ],
+        "high_conf_win_rate": 0.4091,
+        "expectancy_r": -0.0409,
+        "win_patterns_weighted": 6,
+        "loss_patterns_weighted": 14
+      },
+      "status": "REJECTED_CANDIDATE"
     }
   }
 }
