@@ -191,16 +191,29 @@ def fetch_bybit_perpetual_klines(
         return None, f"Exception fetch_bybit_perpetual_klines({symbol}): {exc}"
 
 
-def compute_technical_features(df_1h: pd.DataFrame, df_4h: pd.DataFrame | None = None) -> pd.DataFrame:
+def compute_technical_features(
+    df_1h: pd.DataFrame,
+    df_4h: pd.DataFrame | None = None,
+    horizon_hours: int = 72,
+) -> pd.DataFrame:
     """
     Menghitung indikator teknikal (EMA 9/21, RSI 14, MACD, Momentum, ATR 14, Bollinger Bands,
     Volume, Support/Resistance) serta konfirmasi Multi-Timeframe 4h tanpa look-ahead bias.
 
-    PERBAIKAN PENTING:
-    Target training (3 candle ke depan) diberi nilai NaN untuk 3 baris terakhir agar tidak
-    diam-diam terkonversi menjadi 0 (DOWN).
+    PERBAIKAN PHASE 2:
+    - Horizon prediksi dapat dikonfigurasi (default 72 jam / 3 hari; rentang 24-120 jam).
+    - Target training menggunakan pencocokan timestamp UTC eksak (t + horizon_hours) sehingga
+      missing candle maupun incomplete future window selalu menghasilkan NaN (tidak diam-diam
+      terkonversi menjadi label salah atau 0).
+    - Duplicate timestamp dibersihkan dan diurutkan ascending sebelum perhitungan fitur/target.
     """
+    if horizon_hours < 24 or horizon_hours > 120:
+        raise ValueError(f"horizon_hours harus di rentang 24-120 (1-5 hari), diterima: {horizon_hours}")
+
     data = df_1h.copy()
+    if "timestamp_utc" in data.columns:
+        data["timestamp_utc"] = pd.to_datetime(data["timestamp_utc"], utc=True)
+        data = data.drop_duplicates(subset=["timestamp_utc"]).sort_values("timestamp_utc").reset_index(drop=True)
 
     # Returns / Momentum
     data["ret_1"] = data["close"].pct_change(1)
@@ -277,8 +290,14 @@ def compute_technical_features(df_1h: pd.DataFrame, df_4h: pd.DataFrame | None =
     else:
         data["htf_4h_trend"] = 0.0
 
-    # Target Training: Return 3 jam ke depan lebih tinggi dari close saat ini (NaN untuk 3 baris terakhir)
-    future_close = data["close"].shift(-3)
+    # Target Training: pencocokan timestamp UTC eksak (t + horizon_hours) agar aman terhadap missing candle
+    if "timestamp_utc" in data.columns:
+        close_by_ts = data.set_index("timestamp_utc")["close"]
+        future_ts = data["timestamp_utc"] + pd.Timedelta(hours=horizon_hours)
+        future_close = future_ts.map(close_by_ts)
+    else:
+        future_close = data["close"].shift(-horizon_hours)
+
     data["target"] = np.where(
         future_close.notna(),
         (future_close > data["close"]).astype(float),

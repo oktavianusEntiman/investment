@@ -85,6 +85,20 @@ class TradingConfig:
     # Threshold AI Awal
     long_prob_threshold: float = 62.0
     short_prob_threshold: float = 38.0
+    prediction_horizon_days: int = field(
+        default_factory=lambda: min(5, max(1, int(os.getenv("PREDICTION_HORIZON_DAYS", "3"))))
+    )
+
+    @property
+    def prediction_horizon_hours(self) -> int:
+        """Horizon prediksi dalam jam (1-5 hari -> 24-120 jam, default 72 jam)."""
+        days = min(5, max(1, int(self.prediction_horizon_days)))
+        return days * 24
+
+    @property
+    def purge_hours(self) -> int:
+        """Purge gap walk-forward (horizon + 1 jam buffer)."""
+        return self.prediction_horizon_hours + 1
 
     # AI Risk Guard Policy (Default: Fail-Closed)
     ai_guard_enabled: bool = field(

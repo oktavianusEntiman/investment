@@ -124,7 +124,8 @@ class CryptoPredictor:
             prob_up = float(self.active_model.predict_proba(X_latest)[0][1]) * 100.0
             version_used = self.model_version
         else:
-            train_df = clean_df.iloc[:-3].dropna(subset=FEATURE_COLUMNS + ["target"])
+            horizon_hours = getattr(self.cfg, "prediction_horizon_hours", 72)
+            train_df = clean_df.iloc[:-horizon_hours].dropna(subset=FEATURE_COLUMNS + ["target"])
             if len(train_df) < 50 or train_df["target"].nunique() < 2:
                 return None
             model = lgb.LGBMClassifier(

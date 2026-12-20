@@ -275,6 +275,53 @@ def simulate_trades_realistic(
     }
 
 
+def evaluate_promotion_gate(
+    metrics: dict,
+    cfg: TradingConfig,
+    min_trades: int = 30,
+    min_windows: int = 2,
+) -> tuple[bool, list[str]]:
+    """
+    Gate promosi model objektif berbasis hasil walk-forward out-of-sample,
+    simulasi trading realistis (setelah fee, slippage, funding), dan kalibrasi probabilitas.
+    """
+    reasons: list[str] = []
+    windows_eval = int(metrics.get("walk_forward_windows", 0))
+    if windows_eval < min_windows:
+        reasons.append(f"walk_forward_windows ({windows_eval}) < {min_windows}")
+
+    trades = int(metrics.get("trades", 0))
+    if trades < min_trades:
+        reasons.append(f"trades ({trades}) < {min_trades}")
+
+    net_exp = float(metrics.get("net_expectancy_r", -1.0))
+    if net_exp <= 0.0:
+        reasons.append(f"net_expectancy_r ({net_exp}) <= 0")
+
+    pf = float(metrics.get("profit_factor", 0.0))
+    if pf <= 1.0:
+        reasons.append(f"profit_factor ({pf}) <= 1.0")
+
+    max_dd_r = float(metrics.get("max_drawdown_r", 999.0))
+    max_allowed_dd_r = (
+        cfg.max_total_drawdown_pct / cfg.risk_per_trade_pct
+        if cfg.risk_per_trade_pct > 0
+        else 20.0
+    )
+    if max_dd_r > max_allowed_dd_r:
+        reasons.append(f"max_drawdown_r ({max_dd_r}) > limit ({max_allowed_dd_r:.2f}R)")
+
+    brier = metrics.get("brier_score")
+    if brier is None or float(brier) >= 0.250:
+        reasons.append(f"brier_score ({brier}) >= 0.250")
+
+    roc_auc = float(metrics.get("roc_auc", 0.0))
+    if roc_auc < 0.52:
+        reasons.append(f"roc_auc ({roc_auc}) < 0.52")
+
+    return (len(reasons) == 0), reasons
+
+
 class LearningEngine:
     """
     Mesin evaluasi outcome sinyal & retraining LightGBM tervalidasi:
@@ -303,6 +350,7 @@ class LearningEngine:
         kline_cache: dict[str, pd.DataFrame] = {}
         outcome_rows: list[list] = []
 
+        horizon_hours = self.cfg.prediction_horizon_hours
         for sig in signals:
             sig_id = sig.get("Signal_ID", "")
             direction = sig.get("Predicted_Direction", "NEUTRAL")
@@ -313,20 +361,20 @@ class LearningEngine:
             if sig_time is None:
                 continue
 
-            if (now_utc - sig_time).total_seconds() < 4 * 3600:
+            if (now_utc - sig_time).total_seconds() < (horizon_hours + 1) * 3600:
                 continue
 
             symbol = sig.get("Symbol", "")
             if symbol not in kline_cache:
-                df, _ = fetch_bybit_perpetual_klines(base_url, symbol, interval="60", limit=200)
+                df, _ = fetch_bybit_perpetual_klines(base_url, symbol, interval="60", limit=max(200, horizon_hours + 50))
                 kline_cache[symbol] = df if df is not None else pd.DataFrame()
 
             df = kline_cache[symbol]
             if df.empty:
                 continue
 
-            future_bars = df[df["timestamp_utc"] > sig_time].head(3)
-            if len(future_bars) < 3:
+            future_bars = df[df["timestamp_utc"] > sig_time].head(horizon_hours)
+            if len(future_bars) < horizon_hours:
                 continue
 
             entry = _parse_float(sig.get("Entry_Price"), 0.0)
@@ -390,14 +438,16 @@ class LearningEngine:
         return weight_map
 
     def run_walk_forward_retraining(self, base_url: str, execution_id: str) -> dict:
+        horizon_hours = self.cfg.prediction_horizon_hours
+        purge_hours = self.cfg.purge_hours
         outcome_weights = self._extract_outcome_weights()
         frames: list[pd.DataFrame] = []
 
         for sym in self.cfg.watchlist:
             df_1h, _ = fetch_bybit_perpetual_klines(base_url, sym, interval="60", limit=999)
             df_4h, _ = fetch_bybit_perpetual_klines(base_url, sym, interval="240", limit=400)
-            if df_1h is not None and len(df_1h) >= 200:
-                feat = compute_technical_features(df_1h, df_4h)
+            if df_1h is not None and len(df_1h) >= max(200, horizon_hours + 80):
+                feat = compute_technical_features(df_1h, df_4h, horizon_hours=horizon_hours)
                 feat = feat.dropna(subset=FEATURE_COLUMNS + ["target"]).copy()
                 feat["symbol"] = sym
                 feat["hour_key"] = pd.to_datetime(feat["timestamp_utc"]).dt.strftime("%Y-%m-%d %H:00")
@@ -411,23 +461,25 @@ class LearningEngine:
             return {"status": "SKIPPED", "reason": "Dataset historis tidak mencukupi."}
 
         full_df = pd.concat(frames, ignore_index=True).sort_values("timestamp_utc").reset_index(drop=True)
-        if len(full_df) < 600:
-            return {"status": "SKIPPED", "reason": f"Total sampel ({len(full_df)}) < 600."}
+        min_required_samples = max(600, horizon_hours * 6)
+        if len(full_df) < min_required_samples:
+            return {
+                "status": "SKIPPED",
+                "reason": f"Total sampel ({len(full_df)}) < minimum ({min_required_samples}) untuk horizon {horizon_hours}h.",
+            }
 
-        # Chronological split 80/20 dengan time-based purge 4 jam (bebas bocor antar simbol)
-        unique_ts = sorted(full_df["timestamp_utc"].unique())
-        split_ts = unique_ts[int(len(unique_ts) * 0.8)]
-        purge_cutoff = split_ts - pd.Timedelta(hours=4)
-
-        train_df = full_df[full_df["timestamp_utc"] <= purge_cutoff]
-        test_df = full_df[full_df["timestamp_utc"] >= split_ts]
-
-        if len(train_df) < 400 or len(test_df) < 100 or test_df["target"].nunique() < 2:
-            return {"status": "SKIPPED", "reason": "Split train/test tidak mencukupi atau hanya 1 kelas."}
-
-        X_train, y_train = train_df[FEATURE_COLUMNS], train_df["target"].astype(int)
-        w_train = train_df["sample_weight"].values
-        X_test, y_test = test_df[FEATURE_COLUMNS], test_df["target"].astype(int)
+        # Chronological expanding-window walk-forward dengan purge gap = horizon + 1 jam
+        splits = build_walk_forward_splits(
+            full_df,
+            n_splits=3,
+            train_ratio_start=0.5,
+            purge_hours=purge_hours,
+        )
+        if len(splits) < 2:
+            return {
+                "status": "SKIPPED",
+                "reason": f"Split walk-forward tidak mencukupi ({len(splits)}) dengan purge {purge_hours}h.",
+            }
 
         hyperparams = {
             "n_estimators": 120,
@@ -440,41 +492,125 @@ class LearningEngine:
             "random_state": 42,
             "verbose": -1,
         }
-        candidate = lgb.LGBMClassifier(**hyperparams)
-        candidate.fit(X_train, y_train, sample_weight=w_train)
 
-        probs = candidate.predict_proba(X_test)[:, 1]
-        preds = (probs >= 0.5).astype(int)
+        oos_dfs: list[pd.DataFrame] = []
+        oos_y_true: list[np.ndarray] = []
+        oos_probs: list[np.ndarray] = []
+        window_reports: list[dict] = []
+        last_candidate = None
 
-        acc = round(float(accuracy_score(y_test, preds)), 4)
-        baseline_acc = round(float(max(y_test.mean(), 1.0 - y_test.mean())), 4)
-        prec = round(float(precision_score(y_test, preds, zero_division=0)), 4)
-        rec = round(float(recall_score(y_test, preds, zero_division=0)), 4)
-        f1 = round(float(f1_score(y_test, preds, zero_division=0)), 4)
-        brier = round(float(brier_score_loss(y_test, probs)), 4)
-        roc_auc = round(float(roc_auc_score(y_test, probs)), 4)
-        cm = confusion_matrix(y_test, preds).tolist()
+        fee_bps = self.cfg.estimated_fee_rate * 10000.0
+        slippage_bps = self.cfg.estimated_slippage_rate * 10000.0
+        long_thr = self.cfg.long_prob_threshold / 100.0
+        short_thr = self.cfg.short_prob_threshold / 100.0
 
-        high_conf_mask = (probs >= 0.62) | (probs <= 0.38)
-        if high_conf_mask.sum() >= 10:
-            hc_preds = (probs[high_conf_mask] >= 0.5).astype(int)
-            hc_actual = y_test.values[high_conf_mask]
-            win_rate = float((hc_preds == hc_actual).mean())
-            expectancy = round((win_rate * 1.85) - ((1.0 - win_rate) * 1.35), 4)
-        else:
-            win_rate = acc
-            expectancy = -1.0
+        for idx, (train_df, val_df) in enumerate(splits, start=1):
+            if len(train_df) < 200 or len(val_df) < 50 or val_df["target"].nunique() < 2:
+                continue
+
+            X_train, y_train = train_df[FEATURE_COLUMNS], train_df["target"].astype(int)
+            w_train = train_df["sample_weight"].values
+            X_val, y_val = val_df[FEATURE_COLUMNS], val_df["target"].astype(int)
+
+            candidate = lgb.LGBMClassifier(**hyperparams)
+            candidate.fit(X_train, y_train, sample_weight=w_train)
+            last_candidate = candidate
+
+            val_probs = candidate.predict_proba(X_val)[:, 1]
+            val_preds = (val_probs >= 0.5).astype(int)
+
+            w_sim = simulate_trades_realistic(
+                val_df,
+                val_probs,
+                horizon_bars=horizon_hours,
+                long_threshold=long_thr,
+                short_threshold=short_thr,
+                fee_bps_per_side=fee_bps,
+                slippage_bps_per_side=slippage_bps,
+            )
+            w_cal = evaluate_probability_calibration(y_val.values, val_probs, n_bins=5)
+            window_reports.append({
+                "window": idx,
+                "train_samples": int(len(train_df)),
+                "val_samples": int(len(val_df)),
+                "accuracy": round(float(accuracy_score(y_val, val_preds)), 4),
+                "roc_auc": round(float(roc_auc_score(y_val, val_probs)), 4),
+                "brier_score": w_cal["brier_score"],
+                "trades": w_sim["trades"],
+                "net_expectancy_r": w_sim["net_expectancy_r"],
+                "profit_factor": w_sim["profit_factor"],
+            })
+
+            oos_dfs.append(val_df)
+            oos_y_true.append(y_val.values)
+            oos_probs.append(val_probs)
+
+        if not oos_dfs or last_candidate is None:
+            return {"status": "SKIPPED", "reason": "Tidak ada window walk-forward valid untuk dievaluasi."}
+
+        eval_df = pd.concat(oos_dfs, ignore_index=True)
+        y_all = np.concatenate(oos_y_true)
+        p_all = np.concatenate(oos_probs)
+        preds_all = (p_all >= 0.5).astype(int)
+
+        acc = round(float(accuracy_score(y_all, preds_all)), 4)
+        baseline_acc = round(float(max(y_all.mean(), 1.0 - y_all.mean())), 4)
+        prec = round(float(precision_score(y_all, preds_all, zero_division=0)), 4)
+        rec = round(float(recall_score(y_all, preds_all, zero_division=0)), 4)
+        f1 = round(float(f1_score(y_all, preds_all, zero_division=0)), 4)
+        roc_auc = round(float(roc_auc_score(y_all, p_all)), 4)
+        cm = confusion_matrix(y_all, preds_all).tolist()
+
+        cal_report = evaluate_probability_calibration(y_all, p_all, n_bins=5)
+        sim_report = simulate_trades_realistic(
+            eval_df,
+            p_all,
+            horizon_bars=horizon_hours,
+            long_threshold=long_thr,
+            short_threshold=short_thr,
+            fee_bps_per_side=fee_bps,
+            slippage_bps_per_side=slippage_bps,
+        )
+
+        win_learned_count = int((full_df["sample_weight"] == 1.5).sum())
+        loss_learned_count = 0
+        metrics = {
+            "horizon_hours": horizon_hours,
+            "purge_hours": purge_hours,
+            "walk_forward_windows": len(window_reports),
+            "accuracy": acc,
+            "baseline_accuracy": baseline_acc,
+            "precision": prec,
+            "recall": rec,
+            "f1_score": f1,
+            "roc_auc": roc_auc,
+            "brier_score": cal_report["brier_score"],
+            "calibration": cal_report,
+            "confusion_matrix": cm,
+            "trades": sim_report["trades"],
+            "win_rate": sim_report["win_rate"],
+            "net_expectancy_r": sim_report["net_expectancy_r"],
+            "profit_factor": sim_report["profit_factor"],
+            "max_drawdown_r": sim_report["max_drawdown_r"],
+            "avg_win_r": sim_report["avg_win_r"],
+            "avg_loss_r": sim_report["avg_loss_r"],
+            "by_symbol": sim_report["by_symbol"],
+            "windows": window_reports,
+            "expectancy_r": sim_report["net_expectancy_r"],
+            "win_patterns_weighted": win_learned_count,
+            "loss_patterns_weighted": loss_learned_count,
+        }
+
+        promote, reject_reasons = evaluate_promotion_gate(metrics, self.cfg)
+        status = "PROMOTED_ACTIVE" if promote else "REJECTED_CANDIDATE"
 
         now_wib = datetime.now(WIB).strftime("%Y-%m-%d %H:%M:%S WIB")
         version_tag = f"lgbm-v{datetime.now(UTC).strftime('%Y%m%d.%H%M')}"
         os.makedirs("models", exist_ok=True)
         artifact_path = f"models/{version_tag}.pkl"
 
-        promote = (brier < 0.250) and (acc >= 0.52) and (roc_auc >= 0.52) and (expectancy > 0.0)
-        status = "PROMOTED_ACTIVE" if promote else "REJECTED_CANDIDATE"
-
         with open(artifact_path, "wb") as f:
-            pickle.dump(candidate, f)
+            pickle.dump(last_candidate, f)
 
         registry = {"active_version": "lgbm-baseline-v1.0", "previous_version": "", "models": {}}
         if os.path.exists(self.registry_path):
@@ -485,22 +621,6 @@ class LearningEngine:
             registry["previous_version"] = registry.get("active_version", "")
             registry["active_version"] = version_tag
 
-        win_learned_count = int((full_df["sample_weight"] == 1.5).sum())
-        loss_learned_count = 0
-        metrics = {
-            "accuracy": acc,
-            "baseline_accuracy": baseline_acc,
-            "precision": prec,
-            "recall": rec,
-            "f1_score": f1,
-            "roc_auc": roc_auc,
-            "brier_score": brier,
-            "confusion_matrix": cm,
-            "high_conf_win_rate": round(win_rate, 4),
-            "expectancy_r": expectancy,
-            "win_patterns_weighted": win_learned_count,
-            "loss_patterns_weighted": loss_learned_count,
-        }
         registry["models"][version_tag] = {
             "artifact_path": artifact_path,
             "trained_at_utc": now_wib,
@@ -525,6 +645,11 @@ class LearningEngine:
             ]],
             id_col_index=0,
         )
+        note = (
+            f"Lolos walk-forward gate ({len(window_reports)} windows, horizon={horizon_hours}h)"
+            if promote
+            else f"Ditolak gate: {'; '.join(reject_reasons)}"
+        )
         self.storage.append_unique_rows(
             "LEARNING_LOG",
             [[
@@ -533,9 +658,7 @@ class LearningEngine:
                 len(full_df),
                 json.dumps(metrics),
                 status,
-                f"Lolos validasi (learned {win_learned_count} WIN & {loss_learned_count} LOSS patterns)"
-                if promote
-                else "Belum melampaui ambang validasi (ROC-AUC / Brier / Expectancy)",
+                note,
             ]],
             id_col_index=0,
         )
@@ -545,4 +668,5 @@ class LearningEngine:
             "version": version_tag,
             "samples": len(full_df),
             "metrics": metrics,
+            "reject_reasons": reject_reasons,
         }

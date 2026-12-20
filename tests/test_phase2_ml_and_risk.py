@@ -7,9 +7,11 @@ from src.crypto_bot.config import TradingConfig
 from src.crypto_bot.learning_engine import (
     build_walk_forward_splits,
     evaluate_probability_calibration,
+    evaluate_promotion_gate,
     parse_sheet_timestamp_to_utc,
     simulate_trades_realistic,
 )
+from src.crypto_bot.market_data import compute_technical_features
 from src.crypto_bot.predictor import SignalPrediction
 from src.crypto_bot.risk_manager import RiskManager
 
@@ -121,6 +123,58 @@ class TestPhase2MLAndRisk(unittest.TestCase):
         self.assertEqual(res["trades"], 2)
         self.assertLess(res["net_expectancy_r"], 0.0)
         self.assertIn("BTCUSDT", res["by_symbol"])
+
+    def test_horizon_label_alignment_24h_72h_120h_and_missing_candle(self):
+        ts = pd.date_range("2026-11-01", periods=160, freq="1h", tz="UTC")
+        closes = np.linspace(100.0, 259.0, 160)
+        df = pd.DataFrame({
+            "timestamp_utc": ts,
+            "open": closes,
+            "high": closes + 1.0,
+            "low": closes - 1.0,
+            "close": closes,
+            "volume": np.full(160, 1000.0),
+        })
+        # Add duplicate timestamp to verify deduplication
+        df_dup = pd.concat([df, df.iloc[[10]]], ignore_index=True)
+
+        for horizon in (24, 72, 120):
+            feat = compute_technical_features(df_dup, horizon_hours=horizon)
+            self.assertEqual(len(feat), 160)
+            self.assertTrue(feat["target"].iloc[-horizon:].isna().all())
+            self.assertEqual(float(feat["target"].iloc[0]), 1.0)
+
+        # Drop candle at index 72 -> row 0 must have NaN target for 72h horizon
+        df_gap = df.drop(index=72).reset_index(drop=True)
+        feat_gap = compute_technical_features(df_gap, horizon_hours=72)
+        self.assertTrue(pd.isna(feat_gap["target"].iloc[0]))
+
+    def test_promotion_gate_rejects_insufficient_or_weak_evidence(self):
+        weak_metrics = {
+            "walk_forward_windows": 1,
+            "trades": 12,
+            "net_expectancy_r": -0.05,
+            "profit_factor": 0.92,
+            "max_drawdown_r": 25.0,
+            "brier_score": 0.27,
+            "roc_auc": 0.49,
+        }
+        approved, reasons = evaluate_promotion_gate(weak_metrics, self.cfg, min_trades=30, min_windows=2)
+        self.assertFalse(approved)
+        self.assertGreaterEqual(len(reasons), 5)
+
+        strong_metrics = {
+            "walk_forward_windows": 3,
+            "trades": 45,
+            "net_expectancy_r": 0.22,
+            "profit_factor": 1.38,
+            "max_drawdown_r": 6.5,
+            "brier_score": 0.23,
+            "roc_auc": 0.56,
+        }
+        approved_ok, reasons_ok = evaluate_promotion_gate(strong_metrics, self.cfg, min_trades=30, min_windows=2)
+        self.assertTrue(approved_ok)
+        self.assertEqual(reasons_ok, [])
 
 
 if __name__ == "__main__":
