@@ -40,6 +40,32 @@ class AIRiskGuard:
         self.api_key = os.getenv("GEMINI_API_KEY", "").strip()
         self.cache_ttl = cache_ttl_seconds  # Cache 3 jam per simbol+arah
         self.max_ai_attempts = max_ai_attempts
+        self._available_models: list[str] | None = None
+
+    def _get_model_candidates(self) -> list[str]:
+        if self._available_models is not None:
+            return self._available_models
+        try:
+            list_url = (
+                "https://generativelanguage.googleapis.com/v1beta/models?key="
+                + self.api_key
+            )
+            resp = requests.get(list_url, timeout=10)
+            if resp.status_code == 200:
+                models = resp.json().get("models", [])
+                valid_set = {
+                    m["name"].replace("models/", "")
+                    for m in models
+                    if "generateContent" in m.get("supportedGenerationMethods", [])
+                }
+                ordered = [m for m in GEMINI_MODEL_CHAIN if m in valid_set]
+                if ordered:
+                    self._available_models = ordered
+                    return ordered
+        except Exception:
+            pass
+        self._available_models = list(GEMINI_MODEL_CHAIN)
+        return self._available_models
 
     def _fetch_crypto_headlines(self, symbol: str) -> list[str]:
         coin = symbol.replace("USDT", "").upper()
@@ -115,7 +141,7 @@ class AIRiskGuard:
         }
 
         attempts = 0
-        for model_name in GEMINI_MODEL_CHAIN:
+        for model_name in self._get_model_candidates():
             if attempts >= self.max_ai_attempts:
                 break
             attempts += 1

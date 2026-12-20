@@ -143,8 +143,13 @@ def build_features(df: pd.DataFrame) -> pd.DataFrame:
     data["atr_14"] = tr.rolling(14).mean()
     data["atr_pct"] = data["atr_14"] / data["close"]
 
-    # Target: Apakah harga close 3 jam ke depan lebih tinggi dari close saat ini?
-    data["target"] = (data["close"].shift(-3) > data["close"]).astype(int)
+    # Target: Apakah harga close 3 jam ke depan naik melewati buffer biaya minimum (0.15%)?
+    future_close = data["close"].shift(-3)
+    data["target"] = np.where(
+        future_close.notna(),
+        (future_close > data["close"] * 1.0015).astype(float),
+        np.nan,
+    )
 
     return data
 
@@ -175,8 +180,28 @@ def predict_signal(symbol: str, usd_idr: float) -> str:
     latest_ret3 = float(featured.iloc[-1]["ret_3"]) * 100
 
     train_df = featured.iloc[:-3].dropna(subset=feature_cols + ["target"])
-    if len(train_df) < 50:
+    if len(train_df) < 50 or train_df["target"].nunique() < 2:
         return f"*{symbol} ({TIMEFRAME})*\n- Skip/Error: Sampel training tidak mencukupi.\n"
+
+    # Validasi out-of-sample kronologis (80/20 dengan purge 3 bar)
+    oos_note = ""
+    split_idx = int(len(train_df) * 0.8)
+    purge_idx = max(0, split_idx - 3)
+    val_train = train_df.iloc[:purge_idx]
+    val_test = train_df.iloc[split_idx:]
+    if len(val_train) >= 40 and len(val_test) >= 12 and val_train["target"].nunique() >= 2:
+        val_model = lgb.LGBMClassifier(
+            n_estimators=80,
+            learning_rate=0.05,
+            max_depth=4,
+            num_leaves=15,
+            random_state=42,
+            verbose=-1,
+        )
+        val_model.fit(val_train[feature_cols], val_train["target"])
+        val_preds = (val_model.predict_proba(val_test[feature_cols])[:, 1] >= 0.5).astype(float)
+        oos_acc = float((val_preds == val_test["target"].to_numpy()).mean()) * 100
+        oos_note = f" | OOS Acc: `{oos_acc:.1f}%`"
 
     model = lgb.LGBMClassifier(
         n_estimators=80,
@@ -203,14 +228,14 @@ def predict_signal(symbol: str, usd_idr: float) -> str:
     else:
         rsi_note = f"RSI {latest_rsi:.1f} (Netral)"
 
-    if prob_up >= 62.0:
+    if prob_up >= 62.0 and latest_ema_cross > 0:
         signal_label = "🟢 STRONG BUY (LONG)"
         reason_note = (
             f"Momentum naik kuat ({latest_ret3:+.2f}% 3h), tren {trend_note}, {rsi_note}."
         )
         sl = latest_close - (1.2 * latest_atr)
         tp = latest_close + (2.0 * latest_atr)
-    elif prob_up <= 38.0:
+    elif prob_up <= 38.0 and latest_ema_cross < 0:
         signal_label = "🔴 STRONG SHORT"
         reason_note = (
             f"Tekanan turun dominan ({latest_ret3:+.2f}% 3h), tren {trend_note}, {rsi_note}."
@@ -219,16 +244,25 @@ def predict_signal(symbol: str, usd_idr: float) -> str:
         tp = latest_close - (2.0 * latest_atr)
     else:
         signal_label = "⚪ NEUTRAL / WAIT"
-        reason_note = (
-            f"Sinyal campuran/konsolidasi (3h: {latest_ret3:+.2f}%, {trend_note}, {rsi_note}) — keyakinan AI belum tembus ambang 62% / 38%."
-        )
+        if prob_up >= 62.0 and latest_ema_cross <= 0:
+            reason_note = (
+                f"AI bullish ({prob_up:.1f}%) tapi melawan tren {trend_note} — ditahan demi keamanan ({rsi_note})."
+            )
+        elif prob_up <= 38.0 and latest_ema_cross >= 0:
+            reason_note = (
+                f"AI bearish ({prob_up:.1f}%) tapi melawan tren {trend_note} — ditahan demi keamanan ({rsi_note})."
+            )
+        else:
+            reason_note = (
+                f"Sinyal campuran/konsolidasi (3h: {latest_ret3:+.2f}%, {trend_note}, {rsi_note}) — keyakinan AI belum tembus ambang 62% / 38%."
+            )
         sl = None
         tp = None
 
     lines = [
         f"*{symbol} ({TIMEFRAME})*",
         f"- Harga: `${latest_close:,.2f}` (Rp{price_idr:,.0f})",
-        f"- AI Prob (Up): `{prob_up:.2f}%` → *{signal_label}*",
+        f"- AI Prob (Up): `{prob_up:.2f}%`{oos_note} → *{signal_label}*",
         f"- Alasan: _{reason_note}_",
     ]
 
@@ -272,9 +306,14 @@ def send_telegram(message: str):
             if resp.status_code == 200:
                 print("Berhasil terkirim ke Telegram!")
                 return
+            print("Gagal kirim Telegram (Markdown), mencoba plain text:", resp.text)
+            payload.pop("parse_mode", None)
+            fallback_resp = session.post(url, json=payload, timeout=15)
+            if fallback_resp.status_code == 200:
+                print("Berhasil terkirim ke Telegram (plain text fallback)!")
             else:
-                print("Gagal kirim Telegram:", resp.text)
-                return
+                print("Gagal kirim Telegram fallback:", fallback_resp.text)
+            return
         except requests.exceptions.RequestException as e:
             print(f"Percobaan kirim Telegram {attempt + 1} gagal ({e}), mencoba ulang...")
             time.sleep(2)

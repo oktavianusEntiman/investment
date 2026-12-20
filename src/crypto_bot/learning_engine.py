@@ -155,7 +155,8 @@ class LearningEngine:
             dt_utc = parse_sheet_timestamp_to_utc(out.get("Timestamp_UTC", ""))
             if sym and label in ("WIN", "LOSS") and dt_utc is not None:
                 key = (sym, dt_utc.strftime("%Y-%m-%d %H:00"))
-                weight_map[key] = 2.5 if label == "WIN" else 3.0
+                # Beri bobot moderat hanya pada pola WIN agar tidak memperkuat noise pada target asli saat LOSS
+                weight_map[key] = 1.5 if label == "WIN" else 1.0
 
         trades = self.storage.read_recent_records("TRADE_HISTORY", limit=500)
         for tr in trades:
@@ -164,7 +165,7 @@ class LearningEngine:
             dt_utc = parse_sheet_timestamp_to_utc(tr.get("Opened_At_UTC", ""))
             if sym and net_pnl != 0.0 and dt_utc is not None:
                 key = (sym, dt_utc.strftime("%Y-%m-%d %H:00"))
-                weight_map[key] = 2.5 if net_pnl > 0 else 3.0
+                weight_map[key] = 1.5 if net_pnl > 0 else 1.0
 
         return weight_map
 
@@ -249,7 +250,7 @@ class LearningEngine:
         os.makedirs("models", exist_ok=True)
         artifact_path = f"models/{version_tag}.pkl"
 
-        promote = (brier < 0.255) and (acc >= 0.52) and (roc_auc >= 0.52) and (expectancy > 0.0)
+        promote = (brier < 0.250) and (acc >= 0.52) and (roc_auc >= 0.52) and (expectancy > 0.0)
         status = "PROMOTED_ACTIVE" if promote else "REJECTED_CANDIDATE"
 
         with open(artifact_path, "wb") as f:
@@ -264,8 +265,8 @@ class LearningEngine:
             registry["previous_version"] = registry.get("active_version", "")
             registry["active_version"] = version_tag
 
-        win_learned_count = int((full_df["sample_weight"] == 2.5).sum())
-        loss_learned_count = int((full_df["sample_weight"] == 3.0).sum())
+        win_learned_count = int((full_df["sample_weight"] == 1.5).sum())
+        loss_learned_count = 0
         metrics = {
             "accuracy": acc,
             "baseline_accuracy": baseline_acc,

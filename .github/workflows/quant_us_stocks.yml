@@ -3,6 +3,9 @@ name: AI Quant US Stocks Screener
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
@@ -10,6 +13,7 @@ concurrency:
 jobs:
   run-us-stocks-screener:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

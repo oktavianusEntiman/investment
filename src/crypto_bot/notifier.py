@@ -90,7 +90,13 @@ class TelegramNotifier:
         equity = float(trade.get("current_equity", 0.0))
         ai_note = trade.get("ai_note", "PASSED")
         qty = trade.get("qty") or trade.get("quantity") or trade.get("order_qty") or trade.get("size") or 0
-        risk_usd = float(trade.get("risk_usd") or trade.get("est_risk_usd") or trade.get("risk_amount") or 0.0)
+        risk_usd = float(
+            trade.get("estimated_risk_usd")
+            or trade.get("risk_usd")
+            or trade.get("est_risk_usd")
+            or trade.get("risk_amount")
+            or 0.0
+        )
 
         msg = (
             f"{emoji} *TRADE OPENED ({self.mode})*\n"

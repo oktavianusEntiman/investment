@@ -259,42 +259,53 @@ def main() -> None:
                     else:
                         if verdict.risk_multiplier < 1.0:
                             qty_step = float(rules.get("qty_step", 0.001))
-                            min_qty = float(rules.get("min_qty", qty_step))
+                            min_qty = float(rules.get("min_order_qty", qty_step))
+                            min_notional = float(rules.get("min_notional_value", 5.0))
 
-                            # Cari nama atribut kuantitas yang sesuai pada RiskApproval
-                            qty_attr = next(
-                                (a for a in ("quantity", "qty", "order_qty", "size") if hasattr(approval, a)),
-                                None,
+                            from decimal import ROUND_DOWN
+                            from crypto_bot.risk_manager import _quantize_step
+
+                            scaled_qty_str = _quantize_step(
+                                approval.quantity_float * verdict.risk_multiplier,
+                                qty_step,
+                                ROUND_DOWN,
                             )
-                            if qty_attr:
-                                current_qty = float(getattr(approval, qty_attr))
-                                scaled_qty = int((current_qty * verdict.risk_multiplier) / qty_step) * qty_step
-                                if scaled_qty < min_qty:
-                                    exec_status = f"REJECTED_AI_SIZE: Qty setelah {verdict.decision} di bawah min_qty"
-                                    signal_rows.append([
-                                        sig.signal_id,
-                                        sig.timestamp_utc,
-                                        sig.symbol,
-                                        sig.timeframe,
-                                        sig.current_price,
-                                        sig.prob_up,
-                                        sig.prob_down,
-                                        sig.predicted_direction,
-                                        sig.signal_strength,
-                                        sig.confidence_score,
-                                        sig.recommended_entry,
-                                        sig.stop_loss,
-                                        sig.take_profit,
-                                        sig.risk_reward,
-                                        sig.rank_score,
-                                        sig.model_version,
-                                        exec_status,
-                                    ])
-                                    continue
-                                setattr(approval, qty_attr, round(scaled_qty, 6))
+                            scaled_qty = float(scaled_qty_str)
+                            entry_f = float(approval.entry_price_str)
+                            scaled_notional = scaled_qty * entry_f
 
-                            if hasattr(approval, "risk_usd"):
-                                approval.risk_usd = round(float(approval.risk_usd) * verdict.risk_multiplier, 2)
+                            if scaled_qty < min_qty or scaled_notional < min_notional:
+                                exec_status = (
+                                    f"REJECTED_AI_SIZE: Qty ({scaled_qty_str} / ${scaled_notional:.2f}) "
+                                    f"setelah {verdict.decision} di bawah minimum Bybit"
+                                )
+                                signal_rows.append([
+                                    sig.signal_id,
+                                    sig.timestamp_utc,
+                                    sig.symbol,
+                                    sig.timeframe,
+                                    sig.current_price,
+                                    sig.prob_up,
+                                    sig.prob_down,
+                                    sig.predicted_direction,
+                                    sig.signal_strength,
+                                    sig.confidence_score,
+                                    sig.recommended_entry,
+                                    sig.stop_loss,
+                                    sig.take_profit,
+                                    sig.risk_reward,
+                                    sig.rank_score,
+                                    sig.model_version,
+                                    exec_status,
+                                ])
+                                continue
+
+                            approval.quantity_str = scaled_qty_str
+                            approval.quantity_float = scaled_qty
+                            approval.notional_value_usd = round(scaled_notional, 2)
+                            approval.estimated_risk_usd = round(
+                                approval.estimated_risk_usd * verdict.risk_multiplier, 2
+                            )
 
                         # 2. Kirim order ke Bybit & sertakan saldo terkini + alasan AI di Telegram
                         exec_res = exec_engine.execute_signal(sig, approval)

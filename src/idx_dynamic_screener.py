@@ -157,21 +157,46 @@ def write_sheet_state(ws, key: str, value: str):
 
 
 # ==========================================
-# NOTIFIKASI TELEGRAM
+# NOTIFIKASI TELEGRAM (FALLBACK + CHUNKING)
 # ==========================================
+def _split_telegram_message(text: str, max_len: int = 3800) -> list[str]:
+    if len(text) <= max_len:
+        return [text]
+    chunks: list[str] = []
+    current: list[str] = []
+    current_len = 0
+    for block in text.split("\n\n"):
+        block_len = len(block) + 2
+        if current and (current_len + block_len) > max_len:
+            chunks.append("\n\n".join(current))
+            current = [block]
+            current_len = block_len
+        else:
+            current.append(block)
+            current_len += block_len
+    if current:
+        chunks.append("\n\n".join(current))
+    return chunks
+
+
+def _escape_md(text: str) -> str:
+    """Membersihkan karakter Markdown agar pesan berita/AI tidak memecah parse_mode Telegram."""
+    return (
+        str(text)
+        .replace("_", " ")
+        .replace("*", "")
+        .replace("`", "'")
+        .replace("[", "(")
+        .replace("]", ")")
+    )
+
+
 def send_telegram_alert(message: str):
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         print("Telegram credentials tidak ditemukan. Output lokal:\n", message)
         return
 
     url = "https://" + f"api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    payload = {
-        "chat_id": TELEGRAM_CHAT_ID,
-        "text": message,
-        "parse_mode": "Markdown",
-        "disable_web_page_preview": True,
-    }
-
     session = requests.Session()
     retries = Retry(
         total=3,
@@ -180,18 +205,36 @@ def send_telegram_alert(message: str):
     )
     session.mount("https://", HTTPAdapter(max_retries=retries))
 
-    for attempt in range(3):
-        try:
-            resp = session.post(url, json=payload, timeout=15)
-            if resp.status_code == 200:
-                print("Berhasil terkirim ke Telegram!")
-                return
-            else:
-                print("Gagal kirim Telegram:", resp.text)
-                return
-        except requests.exceptions.RequestException as e:
-            print(f"Percobaan {attempt + 1} gagal ({e}), mencoba ulang...")
-            time.sleep(2)
+    for chunk in _split_telegram_message(message):
+        payload = {
+            "chat_id": TELEGRAM_CHAT_ID,
+            "text": chunk,
+            "parse_mode": "Markdown",
+            "disable_web_page_preview": True,
+        }
+        sent = False
+        for attempt in range(3):
+            try:
+                resp = session.post(url, json=payload, timeout=15)
+                if resp.status_code == 200:
+                    print("Berhasil terkirim ke Telegram!")
+                    sent = True
+                    break
+                print("Gagal kirim Telegram (Markdown), mencoba plain text:", resp.text)
+                payload.pop("parse_mode", None)
+                fallback_resp = session.post(url, json=payload, timeout=15)
+                if fallback_resp.status_code == 200:
+                    print("Berhasil terkirim ke Telegram (plain text fallback)!")
+                    sent = True
+                    break
+                print("Gagal kirim Telegram fallback:", fallback_resp.text)
+                break
+            except requests.exceptions.RequestException as e:
+                print(f"Percobaan {attempt + 1} gagal ({e}), mencoba ulang...")
+                time.sleep(2)
+        if not sent:
+            print("[Warning] Satu bagian pesan Telegram gagal terkirim.")
+        time.sleep(0.5)
 
 
 # ==========================================
@@ -455,8 +498,45 @@ def get_idx_data(ticker: str, days: int = 730) -> pd.DataFrame:
 # ==========================================
 # MODEL AI LIGHTGBM & ANALISIS SENTIMEN BERITA
 # ==========================================
-def predict_ai_swing_prob(df: pd.DataFrame, ihsg_df: pd.DataFrame) -> float:
-    """Melatih LightGBM pada data historis saham + IHSG untuk memprediksi peluang profit 5 hari ke depan."""
+def _compute_triple_barrier_target(data: pd.DataFrame, horizon: int = 5, tp_mult: float = 1.5, sl_mult: float = 1.5) -> pd.Series:
+    """
+    Triple-barrier target:
+    - 1 jika TP (close + tp_mult * ATR) tersentuh lebih dulu daripada SL (close - sl_mult * ATR) dalam `horizon` hari.
+    - 0 jika SL tersentuh lebih dulu atau keduanya tidak tercapai (atau keduanya kena di bar yang sama -> konservatif 0).
+    - NaN jika data masa depan belum lengkap.
+    """
+    n = len(data)
+    target = np.full(n, np.nan, dtype=float)
+    closes = data["close"].to_numpy(dtype=float)
+    highs = data["high"].to_numpy(dtype=float)
+    lows = data["low"].to_numpy(dtype=float)
+    atrs = data["atr"].to_numpy(dtype=float)
+
+    for i in range(n - horizon):
+        if np.isnan(closes[i]) or np.isnan(atrs[i]) or atrs[i] <= 0:
+            continue
+        tp_price = closes[i] + (tp_mult * atrs[i])
+        sl_price = closes[i] - (sl_mult * atrs[i])
+        label = 0.0
+        for j in range(i + 1, i + 1 + horizon):
+            hit_sl = lows[j] <= sl_price
+            hit_tp = highs[j] >= tp_price
+            if hit_sl:
+                label = 0.0
+                break
+            if hit_tp:
+                label = 1.0
+                break
+        target[i] = label
+
+    return pd.Series(target, index=data.index)
+
+
+def predict_ai_swing_prob(df: pd.DataFrame, ihsg_df: pd.DataFrame) -> tuple[float, float | None]:
+    """
+    Melatih LightGBM dengan triple-barrier target (SL dicek sebelum TP) + validasi out-of-sample 80/20.
+    Mengembalikan (prob_win_pct, oos_accuracy_pct | None).
+    """
     data = df.copy()
     data["ret_1d"] = data["close"].pct_change(1)
     data["ret_5d"] = data["close"].pct_change(5)
@@ -489,19 +569,32 @@ def predict_ai_swing_prob(df: pd.DataFrame, ihsg_df: pd.DataFrame) -> float:
         data["rel_strength_5d"] = data["ret_5d"] - data["ihsg_ret_5d"]
         features.extend(["ihsg_ret_5d", "ihsg_above_ema20", "rel_strength_5d"])
 
-    future_max_5d = (
-        data["high"].shift(-1).rolling(5, min_periods=5).max().shift(-4)
-    )
-    target_price = data["close"] + (1.5 * data["atr"])
-    data["target"] = np.where(
-        future_max_5d.isna(),
-        np.nan,
-        (future_max_5d >= target_price).astype(float),
+    data["target"] = _compute_triple_barrier_target(
+        data, horizon=5, tp_mult=1.5, sl_mult=1.5
     )
 
     train_df = data.dropna(subset=features + ["target"]).copy()
     if len(train_df) < 100 or train_df["target"].nunique() < 2:
-        return 50.0
+        return 50.0, None
+
+    # Validasi out-of-sample kronologis (80% train / 20% test dengan purge 5 bar)
+    oos_acc: float | None = None
+    split_idx = int(len(train_df) * 0.8)
+    purge_idx = max(0, split_idx - 5)
+    val_train = train_df.iloc[:purge_idx]
+    val_test = train_df.iloc[split_idx:]
+    if len(val_train) >= 60 and len(val_test) >= 15 and val_train["target"].nunique() >= 2:
+        val_model = lgb.LGBMClassifier(
+            n_estimators=60,
+            learning_rate=0.05,
+            max_depth=3,
+            min_child_samples=20,
+            random_state=42,
+            verbose=-1,
+        )
+        val_model.fit(val_train[features], val_train["target"])
+        val_preds = (val_model.predict_proba(val_test[features])[:, 1] >= 0.5).astype(float)
+        oos_acc = round(float((val_preds == val_test["target"].to_numpy()).mean()) * 100, 1)
 
     model = lgb.LGBMClassifier(
         n_estimators=60,
@@ -515,7 +608,7 @@ def predict_ai_swing_prob(df: pd.DataFrame, ihsg_df: pd.DataFrame) -> float:
 
     latest_row = data.iloc[[-1]][features]
     prob_win = model.predict_proba(latest_row)[0][1] * 100
-    return round(prob_win, 1)
+    return round(prob_win, 1), oos_acc
 
 
 def _get_gemini_fallback_models() -> list[str]:
@@ -651,10 +744,23 @@ def _clean_html_text(raw_html: str) -> str:
     return re.sub(r"\s+", " ", no_tags).strip()
 
 
+def _parse_rss_pubdate(raw_date: str) -> tuple[datetime | None, str]:
+    from email.utils import parsedate_to_datetime
+    if not raw_date:
+        return None, "UNKNOWN"
+    try:
+        dt = parsedate_to_datetime(raw_date)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=WIB)
+        return dt.astimezone(WIB), dt.astimezone(WIB).strftime("%d %b %Y")
+    except Exception:
+        return None, raw_date[:16]
+
+
 def _fetch_rss_items(
-    rss_url: str, ticker_upper: str | None = None
+    rss_url: str, ticker_upper: str | None = None, max_age_days: int = 14
 ) -> list[dict]:
-    """Mengambil item berita + snippet deskripsi dari URL RSS."""
+    """Mengambil item berita terbaru (+ filter umur berita) & snippet deskripsi dari URL RSS."""
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -671,6 +777,7 @@ def _fetch_rss_items(
 
     root = ET.fromstring(resp.content)
     items = root.findall(".//item")
+    now_wib = datetime.now(WIB)
     results = []
     for item in items:
         title_el = item.find("title")
@@ -685,10 +792,14 @@ def _fetch_rss_items(
         ):
             continue
 
+        raw_pub = pub_el.text.strip() if pub_el is not None and pub_el.text else ""
+        pub_dt, pub_short = _parse_rss_pubdate(raw_pub)
+        if pub_dt is not None and (now_wib - pub_dt).days > max_age_days:
+            continue
+
         parts = raw_title.rsplit(" - ", 1)
         clean_title = parts[0].strip()
         source = parts[1].strip() if len(parts) > 1 else "Media Pasar Modal"
-        pub_date = pub_el.text.strip() if pub_el is not None else "UNKNOWN"
         snippet = _clean_html_text(desc_el.text if desc_el is not None else "")
         if snippet.lower().startswith(clean_title.lower()[:30]):
             snippet = ""
@@ -696,7 +807,7 @@ def _fetch_rss_items(
         results.append({
             "title": clean_title,
             "source": source,
-            "pub_date": pub_date,
+            "pub_date": pub_short,
             "snippet": snippet[:220],
         })
         if len(results) >= 5:
@@ -738,7 +849,9 @@ def get_news_sentiment(
 
     default_result = {
         "badge": "⚪ Neutral (Berita Tidak Tersedia)",
+        "sentiment": "Neutral",
         "headline": "",
+        "pub_date": "",
         "catalyst": "",
         "risk_note": "",
         "analysis": "",
@@ -771,6 +884,7 @@ def get_news_sentiment(
         top_headline = news_items[0]["title"][:75] + (
             "..." if len(news_items[0]["title"]) > 75 else ""
         )
+        top_pub_date = news_items[0].get("pub_date", "")
 
         # 1. Analisa mendalam dengan gemini-4-hydrogen (fallback otomatis ke versi di bawahnya)
         ai_analysis, used_model = _analyze_news_with_gemini(
@@ -788,14 +902,19 @@ def get_news_sentiment(
 
             if ticker_sent.lower() == "positive":
                 badge = f"🟢 Positive ({conf}%)"
+                norm_sent = "Positive"
             elif ticker_sent.lower() == "negative":
                 badge = f"🔴 Negative ({conf}%)"
+                norm_sent = "Negative"
             else:
                 badge = f"⚪ Neutral ({conf}%)"
+                norm_sent = "Neutral"
 
             return {
                 "badge": badge,
+                "sentiment": norm_sent,
                 "headline": top_headline,
+                "pub_date": top_pub_date,
                 "catalyst": catalyst,
                 "risk_note": risk_note,
                 "analysis": summary,
@@ -823,14 +942,19 @@ def get_news_sentiment(
 
         if total_score > 0:
             badge = f"🟢 Positive (+{total_score})"
+            norm_sent = "Positive"
         elif total_score < 0:
             badge = f"🔴 Negative ({total_score})"
+            norm_sent = "Negative"
         else:
             badge = "⚪ Neutral"
+            norm_sent = "Neutral"
 
         return {
             "badge": badge,
+            "sentiment": norm_sent,
             "headline": top_headline,
+            "pub_date": top_pub_date,
             "catalyst": "",
             "risk_note": "",
             "analysis": "Rule-based sentiment (Gemini quota/503 fallback)",
@@ -901,51 +1025,76 @@ def scan_liquid_market(
             )
 
             last = df.iloc[-1]
-            prev_res = df["high"].tail(20).max()
+            prev = df.iloc[-2]
+            prev_res = df["high"].iloc[-21:-1].max()
 
             is_uptrend = last["ema20"] > last["ema50"]
+            is_bullish_candle = (last["close"] > last["open"]) or (last["close"] > prev["close"])
             dist_ema20 = (last["close"] - last["ema20"]) / last["ema20"]
             is_pullback = -0.015 <= dist_ema20 <= 0.03 and (
                 40 <= last["rsi"] <= 62
             )
             is_breakout = (
-                (last["close"] >= prev_res * 0.99)
+                is_bullish_candle
+                and (last["close"] >= prev_res * 0.99)
                 and (last["vol_ratio"] >= 1.5)
                 and (last["rsi"] <= 72)
             )
 
             if (is_uptrend and is_pullback) or is_breakout:
-                ai_prob = predict_ai_swing_prob(df, ihsg_df)
+                ai_prob, oos_acc = predict_ai_swing_prob(df, ihsg_df)
 
                 setup_type = (
                     "BREAKOUT + VOL" if is_breakout else "PULLBACK UPTREND"
                 )
                 entry_low = round_idx_tick(last["close"] * 0.992)
-                entry_high = round_idx_tick(last["close"])
-                cut_loss = round_idx_tick(last["close"] - (1.5 * last["atr"]))
-                tp1 = round_idx_tick(last["close"] + (2.0 * last["atr"]))
-                tp2 = round_idx_tick(last["close"] + (3.5 * last["atr"]))
+                entry_high = max(1, round_idx_tick(last["close"]))
+                cut_loss = max(1, round_idx_tick(last["close"] - (1.5 * last["atr"])))
+                tp1 = round_idx_tick(last["close"] + (1.5 * last["atr"]))
+                tp2 = round_idx_tick(last["close"] + (3.0 * last["atr"]))
 
-                tech_score = (last["vol_ratio"] * 30) + (last["rsi"] * 0.4)
+                # Filter manajemen risiko: buang risiko terlalu lebar (> 12%) atau R/R terlalu tipis
+                cl_pct = (1 - cut_loss / entry_high) * 100
+                tp1_pct = (tp1 / entry_high - 1) * 100
+                tp2_pct = (tp2 / entry_high - 1) * 100
+                if cl_pct <= 0 or cl_pct > 12.0:
+                    continue
+                rr_tp1 = round(tp1_pct / cl_pct, 2)
+                rr_tp2 = round(tp2_pct / cl_pct, 2)
+                if rr_tp2 < 1.5:
+                    continue
+
+                # Estimasi biaya transaksi round-trip BEI (~0.40%)
+                fee_rt_pct = 0.40
+                net_tp1_pct = tp1_pct - fee_rt_pct
+                net_tp2_pct = tp2_pct - fee_rt_pct
+
+                # Cap vol_ratio agar lonjakan volume sesaat tidak mendominasi AI_Prob
+                capped_vol_ratio = min(float(last["vol_ratio"]), 3.0)
+                tech_score = (capped_vol_ratio * 20) + (float(last["rsi"]) * 0.4)
                 final_score = round((tech_score * 0.4) + (ai_prob * 0.6), 1)
 
                 candidates.append({
                     "FinalScore": final_score,
                     "AI_Prob": ai_prob,
+                    "OOS_Acc": oos_acc,
                     "Ticker": ticker,
                     "Setup": setup_type,
                     "Last Price": int(last["close"]),
                     "Vol Ratio": f"{last['vol_ratio']:.2f}x",
                     "RSI": round(last["rsi"], 1),
+                    "RR_TP1": rr_tp1,
+                    "RR_TP2": rr_tp2,
+                    "CL_Pct": round(cl_pct, 1),
                     "Entry Area": f"Rp{entry_low:,} - Rp{entry_high:,}",
                     "Cut Loss": (
-                        f"Rp{cut_loss:,} (-{(1 - cut_loss/entry_high)*100:.1f}%)"
+                        f"Rp{cut_loss:,} (-{cl_pct:.1f}%)"
                     ),
                     "TP 1 (50%)": (
-                        f"Rp{tp1:,} (+{(tp1/entry_high - 1)*100:.1f}%)"
+                        f"Rp{tp1:,} (+{tp1_pct:.1f}% | net +{net_tp1_pct:.1f}%)"
                     ),
                     "TP 2 (50%)": (
-                        f"Rp{tp2:,} (+{(tp2/entry_high - 1)*100:.1f}%)"
+                        f"Rp{tp2:,} (+{tp2_pct:.1f}% | net +{net_tp2_pct:.1f}%)"
                     ),
                 })
 
@@ -957,14 +1106,20 @@ def scan_liquid_market(
         candidates, key=lambda x: x["FinalScore"], reverse=True
     )
 
-    for item in top_candidates[:5]:
+    # Analisa sentimen hingga 8 kandidat teratas, lalu sesuaikan ranking sebelum dipotong Top 5
+    for item in top_candidates[:8]:
         news_res = get_news_sentiment(
             item["Ticker"],
             tech_context=item,
             ihsg_summary=ihsg_summary,
         )
+        sent = news_res.get("sentiment", "Neutral")
+        sent_adj = 5.0 if sent == "Positive" else (-15.0 if sent == "Negative" else 0.0)
+        item["AdjustedScore"] = round(item["FinalScore"] + sent_adj, 1)
+        item["Sentiment"] = sent
         item["SentimentBadge"] = news_res["badge"]
         item["Headline"] = news_res["headline"]
+        item["NewsDate"] = news_res.get("pub_date", "")
         item["Catalyst"] = news_res["catalyst"]
         item["RiskNote"] = news_res["risk_note"]
         item["NewsAnalysis"] = news_res["analysis"]
@@ -976,7 +1131,10 @@ def scan_liquid_market(
             )
         time.sleep(1.5)
 
-    return top_candidates
+    for item in top_candidates[8:]:
+        item["AdjustedScore"] = item["FinalScore"]
+
+    return sorted(top_candidates, key=lambda x: x["AdjustedScore"], reverse=True)
 
 
 # ==========================================
@@ -1018,48 +1176,75 @@ if __name__ == "__main__":
     if is_after_hours_trial:
         write_sheet_state(ws, "last_closed_run_date", today_str)
 
+    run_time_str = datetime.now(WIB).strftime("%d %b %Y, %H:%M WIB")
+    data_src_label = "API.co.id (fallback YF)" if API_CO_ID_KEY else "Yahoo Finance (.JK)"
+    is_ihsg_bearish = "BEARISH" in ihsg_summary.upper()
+
     header_status = "📊 *IDX Hybrid AI Screener"
     if is_after_hours_trial:
         header_status = (
             f"🌙 *IDX Post-Market Hybrid AI* ({reason})\n📊 *Top Picks"
         )
 
+    regime_warning = (
+        "\n⚠️ _Peringatan: IHSG sedang BEARISH — pertimbangkan ukuran posisi lebih kecil / selektif._"
+        if is_ihsg_bearish
+        else ""
+    )
+
     if not hasil_scan:
         msg = (
             f"{header_status} (LQ45)*\n"
-            f"📈 *IHSG:* {ihsg_summary}\n\n"
+            f"🕒 *Waktu:* {run_time_str} | *Sumber:* {data_src_label}\n"
+            f"📈 *IHSG:* {ihsg_summary}{regime_warning}\n\n"
             f"Belum ada saham likuid yang masuk kriteria entry ideal saat ini."
         )
     else:
         lines = [
             f"{header_status} ({len(hasil_scan)} Kandidat)*\n"
-            f"📈 *IHSG:* {ihsg_summary}\n"
+            f"🕒 *Waktu:* {run_time_str} | *Sumber:* {data_src_label}\n"
+            f"📈 *IHSG:* {ihsg_summary}{regime_warning}\n"
         ]
-        for item in hasil_scan[:5]:
+        for rank_idx, item in enumerate(hasil_scan[:5], start=1):
             ai_badge = (
                 "🔥"
                 if item["AI_Prob"] >= 65
                 else ("✅" if item["AI_Prob"] >= 55 else "⚠️")
             )
-            news_block = f"• Sentimen ({item.get('ModelUsed', '-')}): {item['SentimentBadge']}"
-            if item.get("Catalyst"):
-                news_block += f" | Katalis: *{item['Catalyst']}*"
-            if item.get("Headline"):
-                news_block += f"\n  ↳ _Berita:_ {item['Headline']}"
-            if item.get("NewsAnalysis"):
-                news_block += f"\n  ↳ _Analisa:_ {item['NewsAnalysis']}"
-            if item.get("RiskNote"):
-                news_block += f"\n  ↳ _Risiko:_ {item['RiskNote']}"
+            oos_text = (
+                f" | OOS Acc: {item['OOS_Acc']}%"
+                if item.get("OOS_Acc") is not None
+                else ""
+            )
+            skip_flag = ""
+            if item.get("Sentiment") == "Negative":
+                skip_flag = " `⛔ HATI-HATI: BERITA NEGATIF`"
+            elif item["AI_Prob"] < 50:
+                skip_flag = " `⚠️ AI < 50%`"
 
+            date_tag = f" ({item['NewsDate']})" if item.get("NewsDate") else ""
+            news_block = f"• Sentimen ({_escape_md(item.get('ModelUsed', '-'))}): {_escape_md(item.get('SentimentBadge', '-'))}"
+            if item.get("Catalyst"):
+                news_block += f" | Katalis: *{_escape_md(item['Catalyst'])}*"
+            if item.get("Headline"):
+                news_block += f"\n  ↳ _Berita{date_tag}:_ {_escape_md(item['Headline'])}"
+            if item.get("NewsAnalysis"):
+                news_block += f"\n  ↳ _Analisa:_ {_escape_md(item['NewsAnalysis'])}"
+            if item.get("RiskNote"):
+                news_block += f"\n  ↳ _Risiko:_ {_escape_md(item['RiskNote'])}"
+
+            score_shown = item.get("AdjustedScore", item["FinalScore"])
             lines.append(
-                f"*{item['Ticker']}* ({item['Setup']})\n"
-                f"• AI Win Prob: {ai_badge} *{item['AI_Prob']}%* | Skor: {item['FinalScore']}\n"
+                f"*#{rank_idx} {item['Ticker']}* ({item['Setup']}){skip_flag}\n"
+                f"• AI Win Prob: {ai_badge} *{item['AI_Prob']}%*{oos_text} | Skor: {score_shown}\n"
                 f"• Harga: Rp{item['Last Price']:,} (RSI {item['RSI']} | Vol {item['Vol Ratio']})\n"
-                f"• Entry: `{item['Entry Area']}`\n"
+                f"• Entry: `{item['Entry Area']}` | R/R: `1:{item['RR_TP1']} / 1:{item['RR_TP2']}`\n"
                 f"• CL: `{item['Cut Loss']}`\n"
-                f"• TP1: `{item['TP 1 (50%)']}` | TP2: `{item['TP 2 (50%)']}`\n"
+                f"• TP1: `{item['TP 1 (50%)']}`\n"
+                f"• TP2: `{item['TP 2 (50%)']}`\n"
                 f"{news_block}\n"
             )
+        lines.append("_Catatan: Net TP sudah dikurangi estimasi fee round-trip BEI ~0.40%._")
         msg = "\n".join(lines)
 
     print(msg)

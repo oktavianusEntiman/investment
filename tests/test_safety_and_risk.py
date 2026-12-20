@@ -88,6 +88,35 @@ class TestSafetyAndRisk(unittest.TestCase):
         tripped_unprot, _ = rm.evaluate_circuit_breaker(995.0, {"high_water_mark": "1000"}, ["ETHUSDT"])
         self.assertTrue(tripped_unprot)
 
+    def test_reduce_risk_scaling_uses_real_risk_approval_fields(self):
+        from decimal import ROUND_DOWN
+        from crypto_bot.risk_manager import RiskApproval, _quantize_step
+
+        approval = RiskApproval(
+            approved=True,
+            reason="APPROVED",
+            quantity_str="0.010",
+            quantity_float=0.010,
+            entry_price_str="95000.0",
+            stop_loss_str="94000.0",
+            take_profit_str="97000.0",
+            leverage=1,
+            estimated_risk_usd=10.0,
+            notional_value_usd=950.0,
+        )
+        multiplier = 0.5
+        qty_step = 0.001
+        scaled_qty_str = _quantize_step(approval.quantity_float * multiplier, qty_step, ROUND_DOWN)
+        approval.quantity_str = scaled_qty_str
+        approval.quantity_float = float(scaled_qty_str)
+        approval.notional_value_usd = round(approval.quantity_float * float(approval.entry_price_str), 2)
+        approval.estimated_risk_usd = round(approval.estimated_risk_usd * multiplier, 2)
+
+        self.assertEqual(approval.quantity_str, "0.005")
+        self.assertAlmostEqual(approval.quantity_float, 0.005)
+        self.assertAlmostEqual(approval.estimated_risk_usd, 5.0)
+        self.assertAlmostEqual(approval.notional_value_usd, 475.0)
+
 
 if __name__ == "__main__":
     unittest.main()
