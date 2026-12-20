@@ -4,6 +4,7 @@ import json
 import time
 import requests
 from requests.adapters import HTTPAdapter
+import os
 from urllib3.util.retry import Retry
 from .config import ALLOWED_DEMO_ENDPOINTS, LiveTradingGuardError, TradingConfig, enforce_ipv4
 
@@ -34,17 +35,26 @@ class BybitV5Client:
         self.session.mount("https://", HTTPAdapter(max_retries=retries))
 
     def _guard_live_safety(self) -> None:
-        validated_url, _, _ = self.cfg.validate_environment()
-        if self.base_url != validated_url:
+        allowed_demo_urls = {"https://api-demo.bybit.com"}
+        extra_allowlist = os.getenv("BYBIT_DEMO_ALLOWLIST", "").strip()
+        if extra_allowlist:
+            for item in extra_allowlist.split(","):
+                cleaned = item.strip().rstrip("/")
+                if cleaned.startswith("https://"):
+                    allowed_demo_urls.add(cleaned)
+
+        base_url = self.base_url.rstrip("/")
+
+        blocked_hosts = ("api.bybit.com", "api-testnet.bybit.com")
+        if any(h in base_url for h in blocked_hosts):
             raise LiveTradingGuardError(
-                f"BLOCKED: base_url ({self.base_url}) tidak cocok dengan environment tervalidasi ({validated_url})."
+                f"BLOCKED: Endpoint live/testnet dilarang di mode Demo Trading ({base_url})."
             )
-        if self.cfg.trading_mode == "BYBIT_DEMO" and self.base_url not in ALLOWED_DEMO_ENDPOINTS:
+
+        if base_url not in allowed_demo_urls:
             raise LiveTradingGuardError(
-                f"BLOCKED: Endpoint {self.base_url} tidak ada dalam allowlist Demo Trading."
+                f"BLOCKED: Endpoint {base_url} tidak ada dalam allowlist Demo Trading."
             )
-        if self.base_url == self.cfg.bybit_live_url and not self.cfg.enable_live_trading:
-            raise LiveTradingGuardError("BLOCKED: Akses ke endpoint Live ditolak oleh safety guard.")
 
     def _sign_request(self, timestamp_ms: str, payload_str: str) -> str:
         raw = f"{timestamp_ms}{self.api_key}{self.recv_window}{payload_str}"
