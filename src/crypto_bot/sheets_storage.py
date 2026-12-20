@@ -1,5 +1,6 @@
-from datetime import datetime
+from datetime import datetime, timezone
 import json
+import time
 from google.oauth2.service_account import Credentials
 import gspread
 
@@ -69,7 +70,14 @@ WORKSHEET_SCHEMAS: dict[str, list[str]] = {
 
 
 class SheetsStorage:
-    """Manajemen penyimpanan terpusat Google Sheets dengan range lock A:C & proteksi duplikasi."""
+    """
+    Manajemen penyimpanan terpusat Google Sheets dengan range lock A:C & proteksi duplikasi.
+
+    Catatan Arsitektur:
+    Google Sheets `batch_update` BUKAN server-side compare-and-swap (CAS) atomik.
+    Mekanisme execution lock & optimistic state_version di kelas ini bersifat
+    best-effort coordination lintas GitHub Actions dan cron-job.org.
+    """
 
     def __init__(self, gcp_sa_key: str, gsheet_id: str):
         if not gcp_sa_key or not gsheet_id:
@@ -101,7 +109,7 @@ class SheetsStorage:
         """
         dropdown_rules = {
             "RISK_STATE": {
-                "trading_status": ["ACTIVE", "PAUSED"],
+                "trading_status": ["ACTIVE", "PAUSED", "RECOVERY_REVIEW", "ACTIVE_AFTER_APPROVAL"],
             },
             "CONFIG": {
                 "TRADING_MODE": ["BYBIT_DEMO", "BYBIT_LIVE"],
@@ -213,6 +221,101 @@ class SheetsStorage:
             ws.batch_update(batch_data, value_input_option="RAW")
         if title in ("RISK_STATE", "CONFIG"):
             self.apply_master_dropdowns()
+
+    # --- BEST-EFFORT EXECUTION LOCK & OPTIMISTIC VERSION CHECK ---
+    def acquire_execution_lock(
+        self,
+        owner_id: str,
+        lease_seconds: int = 120,
+        verify_delay_seconds: float = 0.5,
+        now_ts: int | None = None,
+    ) -> tuple[bool, str]:
+        """
+        Best-effort distributed execution lock di RISK_STATE.
+        PERINGATAN: Google Sheets tidak menjamin CAS atomik; fungsi ini memakai
+        lease expiration + re-read verification dan menolak eksekusi bila kepemilikan ambigu.
+        """
+        ts = int(time.time()) if now_ts is None else int(now_ts)
+        try:
+            state = self.read_key_value_sheet("RISK_STATE")
+        except Exception as exc:
+            return False, f"LOCK_READ_ERROR: {exc}"
+
+        current_owner = str(state.get("exec_lock_owner", "")).strip()
+        try:
+            expires_at = int(float(state.get("exec_lock_expires_at_ts", "0") or 0))
+        except ValueError:
+            return False, "LOCK_AMBIGUOUS: exec_lock_expires_at_ts tidak valid."
+
+        if current_owner and current_owner != owner_id and expires_at > ts:
+            return False, f"LOCK_HELD_BY_{current_owner}_UNTIL_{expires_at}"
+
+        new_expires = ts + max(10, int(lease_seconds))
+        acquired_iso = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        expires_iso = datetime.fromtimestamp(new_expires, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        try:
+            self.upsert_key_values("RISK_STATE", {
+                "exec_lock_owner": owner_id,
+                "exec_lock_acquired_at_utc": acquired_iso,
+                "exec_lock_expires_at_utc": expires_iso,
+                "exec_lock_expires_at_ts": str(new_expires),
+            })
+        except Exception as exc:
+            return False, f"LOCK_WRITE_ERROR: {exc}"
+
+        if verify_delay_seconds > 0:
+            time.sleep(verify_delay_seconds)
+
+        try:
+            verify_state = self.read_key_value_sheet("RISK_STATE")
+        except Exception as exc:
+            return False, f"LOCK_VERIFY_ERROR: {exc}"
+
+        verified_owner = str(verify_state.get("exec_lock_owner", "")).strip()
+        if verified_owner != owner_id:
+            return False, f"LOCK_CONFLICT: owner saat verifikasi adalah '{verified_owner}'"
+
+        return True, "LOCK_ACQUIRED"
+
+    def release_execution_lock(self, owner_id: str) -> tuple[bool, str]:
+        """Melepas lock hanya jika exec_lock_owner masih sama dengan owner_id."""
+        try:
+            state = self.read_key_value_sheet("RISK_STATE")
+        except Exception as exc:
+            return False, f"LOCK_RELEASE_READ_ERROR: {exc}"
+
+        current_owner = str(state.get("exec_lock_owner", "")).strip()
+        if current_owner and current_owner != owner_id:
+            return False, f"LOCK_RELEASE_SKIPPED: milik '{current_owner}', bukan '{owner_id}'"
+
+        self.upsert_key_values("RISK_STATE", {
+            "exec_lock_owner": "",
+            "exec_lock_expires_at_ts": "0",
+            "exec_lock_expires_at_utc": "",
+        })
+        return True, "LOCK_RELEASED"
+
+    def update_risk_state_if_version_matches(
+        self,
+        expected_version: str,
+        updates: dict[str, str],
+    ) -> tuple[bool, str]:
+        """
+        Optimistic state_version check (best-effort, bukan server-side CAS).
+        Menolak overwrite bila state_version di Sheets sudah berubah.
+        """
+        try:
+            current = self.read_key_value_sheet("RISK_STATE")
+        except Exception as exc:
+            return False, f"STATE_READ_ERROR: {exc}"
+
+        current_ver = str(current.get("state_version", "0")).strip()
+        if str(expected_version).strip() != current_ver:
+            return False, f"STATE_VERSION_CONFLICT: expected={expected_version}, actual={current_ver}"
+
+        self.upsert_key_values("RISK_STATE", updates)
+        return True, "UPDATED"
 
     def append_unique_rows(self, title: str, rows: list[list], id_col_index: int = 0) -> int:
         """Menambahkan banyak baris sekaligus dengan table_range='A1' dan anti-duplikasi ID."""

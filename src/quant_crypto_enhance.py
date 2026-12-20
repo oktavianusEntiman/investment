@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+from decimal import ROUND_DOWN
 import uuid
 from crypto_bot.ai_risk_guard import AIRiskGuard
 from crypto_bot.bybit_client import BybitV5Client
@@ -12,7 +13,7 @@ from crypto_bot.market_data import (
 )
 from crypto_bot.notifier import TelegramNotifier
 from crypto_bot.predictor import CryptoPredictor, SignalPrediction
-from crypto_bot.risk_manager import RiskManager
+from crypto_bot.risk_manager import RiskManager, _quantize_step
 from crypto_bot.sheets_storage import SheetsStorage
 
 
@@ -41,7 +42,6 @@ def sync_closed_trades(
 
         symbol = item.get("symbol", "")
         side = item.get("side", "")
-        # Jika order penutup adalah Sell, posisi sebelumnya adalah LONG
         direction = "LONG" if side == "Sell" else "SHORT"
         entry_p = float(item.get("avgEntryPrice") or 0.0)
         exit_p = float(item.get("avgExitPrice") or 0.0)
@@ -53,10 +53,8 @@ def sync_closed_trades(
         created_ms = int(item.get("createdTime") or 0)
         updated_ms = int(item.get("updatedTime") or created_ms)
         hold_min = round(max(0.0, (updated_ms - created_ms) / 60000.0), 1)
-        closed_utc = datetime.fromtimestamp(updated_ms / 1000.0, tz=WIB).strftime("%Y-%m-%d %H:%M:%S WIB"
-        )
-        opened_utc = datetime.fromtimestamp(created_ms / 1000.0, tz=WIB).strftime("%Y-%m-%d %H:%M:%S WIB"
-        )
+        closed_wib = datetime.fromtimestamp(updated_ms / 1000.0, tz=WIB).strftime("%Y-%m-%d %H:%M:%S WIB")
+        opened_wib = datetime.fromtimestamp(created_ms / 1000.0, tz=WIB).strftime("%Y-%m-%d %H:%M:%S WIB")
 
         if net_pnl < 0:
             consec_losses += 1
@@ -79,8 +77,8 @@ def sync_closed_trades(
             round(net_pnl, 4),
             hold_min,
             item.get("execType", "Trade"),
-            opened_utc,
-            closed_utc,
+            opened_wib,
+            closed_wib,
         ])
         notifier.notify_trade_closed(
             {
@@ -132,7 +130,7 @@ def main() -> None:
     cfg = TradingConfig()
     notifier = TelegramNotifier(cfg)
 
-    # 1. Validasi Isolasi Environment & Safety Guard
+    # 1. Validasi Isolasi Environment & Allowlist Demo
     base_url, _, _ = cfg.validate_environment()
     client = BybitV5Client(cfg)
 
@@ -140,39 +138,60 @@ def main() -> None:
     storage = SheetsStorage(cfg.gcp_sa_key, cfg.gsheet_id)
     storage.ensure_all_worksheets()
 
+    # 3. Akuisisi Best-Effort Execution Lock (wajib sebelum order apa pun)
+    lock_ok, lock_reason = storage.acquire_execution_lock(
+        owner_id=execution_id,
+        lease_seconds=cfg.execution_lock_lease_seconds,
+    )
+    if not lock_ok:
+        msg = f"Eksekusi dilewati karena execution lock gagal/sedang aktif: {lock_reason}"
+        print(msg)
+        storage.log_system_event(execution_id, "SKIPPED_LOCK", "Orchestrator", "WARNING", msg)
+        return
+
     try:
         usd_idr = get_usd_to_idr()
         now_utc = datetime.now(UTC)
         today_utc_str = now_utc.strftime("%Y-%m-%d")
 
-        # 3. Rekonsiliasi Posisi Aktif & Time-Based Exit (4 Jam)
+        # 4. Rekonsiliasi Posisi Aktif & Time-Based Exit
         exec_engine = ExecutionEngine(cfg, client, storage)
-        open_positions, unprotected_symbols, _ = exec_engine.reconcile_positions_and_time_exits()
+        reconciliation_failed = False
+        try:
+            open_positions, unprotected_symbols, _ = exec_engine.reconcile_positions_and_time_exits()
+        except Exception as rec_exc:
+            reconciliation_failed = True
+            open_positions, unprotected_symbols = [], []
+            storage.log_system_event(execution_id, "FAILED", "Reconcile", "ERROR", str(rec_exc))
+
         storage.append_unique_rows(
             "POSITION_HISTORY",
             _build_position_rows(open_positions, execution_id),
             id_col_index=0,
         )
 
-        # 4. Sinkronisasi Wallet, Risk State & Closed Trades
+        # 5. Sinkronisasi Wallet, Risk State & Closed Trades
         wallet = client.get_usdt_wallet_balance()
-        current_equity = wallet["equity"] if wallet["equity"] > 0 else cfg.initial_capital
+        current_equity = wallet["equity"] if wallet["equity"] > 0 else 0.0
         risk_state = storage.read_key_value_sheet("RISK_STATE")
+        expected_version = str(risk_state.get("state_version", "0")).strip()
 
-        if risk_state.get("current_date_utc") != today_utc_str:
+        if current_equity > 0 and risk_state.get("current_date_utc") != today_utc_str:
             risk_state["current_date_utc"] = today_utc_str
             risk_state["daily_starting_equity"] = str(round(current_equity, 4))
 
-        hwm = max(float(risk_state.get("high_water_mark", current_equity) or current_equity), current_equity)
-        risk_state["high_water_mark"] = str(round(hwm, 4))
-        risk_state["current_equity"] = str(round(current_equity, 4))
+        if current_equity > 0:
+            hwm = max(float(risk_state.get("high_water_mark", current_equity) or current_equity), current_equity)
+            risk_state["high_water_mark"] = str(round(hwm, 4))
+            risk_state["current_equity"] = str(round(current_equity, 4))
+
         risk_state = sync_closed_trades(client, storage, notifier, risk_state, usd_idr)
 
-        # 5. Evaluasi Outcome Sinyal Historis yang Sudah Matang
+        # 6. Evaluasi Outcome Sinyal Historis yang Sudah Matang
         learner = LearningEngine(cfg, storage)
         learner.evaluate_matured_signals(base_url)
 
-        # 6. Pengambilan Data Market Bybit V5 & Analisis AI Multi-Timeframe
+        # 7. Pengambilan Data Market Bybit V5 & Analisis AI Multi-Timeframe
         predictor = CryptoPredictor(cfg)
         predictions: list[SignalPrediction] = []
         market_rows: list[list] = []
@@ -213,28 +232,37 @@ def main() -> None:
         storage.append_unique_rows("MARKET_DATA", market_rows, id_col_index=0)
         ranked_signals = predictor.rank_signals(predictions)
 
-        # 7. Evaluasi Circuit Breaker & Risk Management
+        # 8. Evaluasi Circuit Breaker Persisten (Tanpa Auto-Reset)
         risk_mgr = RiskManager(cfg)
         cb_tripped, cb_reason = risk_mgr.evaluate_circuit_breaker(
             current_equity=current_equity,
             risk_state=risk_state,
             unprotected_positions=unprotected_symbols,
+            reconciliation_failed=reconciliation_failed,
         )
+        risk_state = risk_mgr.transition_circuit_breaker_state(risk_state, cb_tripped, cb_reason)
 
         last_alert = risk_state.get("last_alert_reason", "")
-        if cb_tripped:
-            risk_state["trading_status"] = "PAUSED"
-            risk_state["pause_reason"] = cb_reason
-            if cb_reason != last_alert:
-                notifier.notify_risk_alert("CIRCUIT BREAKER", cb_reason, risk_state)
-                risk_state["last_alert_reason"] = cb_reason
-        else:
-            risk_state["trading_status"] = "ACTIVE"
-            risk_state["pause_reason"] = ""
+        if cb_tripped and cb_reason != last_alert:
+            notifier.notify_risk_alert("CIRCUIT BREAKER", cb_reason, risk_state)
+            risk_state["last_alert_reason"] = cb_reason
+        elif not cb_tripped:
             risk_state["last_alert_reason"] = ""
 
-        # 8. Eksekusi Order Demo Jika Memenuhi Syarat
-        ai_guard = AIRiskGuard(cache_ttl_seconds=10800)  # Cache 3 jam untuk hemat token
+        # 9. Eksekusi Order Demo Jika Memenuhi Syarat
+        ai_guard = AIRiskGuard(
+            cache_ttl_seconds=10800,
+            max_retries=cfg.gemini_max_retries,
+            initial_backoff_seconds=cfg.gemini_initial_backoff_seconds,
+            max_backoff_seconds=cfg.gemini_max_backoff_seconds,
+            request_timeout_seconds=cfg.gemini_request_timeout_seconds,
+            cooldown_seconds=cfg.gemini_cooldown_seconds,
+            max_total_duration_seconds=cfg.gemini_max_total_duration_seconds,
+            model_name=cfg.gemini_model,
+            enabled=cfg.ai_guard_enabled,
+            allow_skip_by_config=cfg.ai_guard_allow_skip_by_config,
+            require_news=cfg.ai_guard_require_news,
+        )
         processed_ids = {
             r.get("Signal_ID") for r in storage.read_recent_records("SIGNAL_HISTORY", limit=300)
         }
@@ -252,18 +280,21 @@ def main() -> None:
                     processed_signal_ids=processed_ids,
                 )
                 if approval.approved:
-                    # 1. Evaluasi AI Risk Guard sebelum eksekusi order
                     verdict = ai_guard.evaluate_trade(sig, risk_state)
+                    if verdict.alert_event and risk_state.get("gemini_last_alert_state") != verdict.alert_event:
+                        notifier.notify_risk_alert(
+                            verdict.alert_event,
+                            f"{sig.symbol}: {verdict.reason}",
+                            risk_state,
+                        )
+                        risk_state["gemini_last_alert_state"] = verdict.alert_event
                     if not verdict.approved:
-                        exec_status = f"REJECTED_AI_GUARD ({verdict.model_used}): {verdict.reason}"
+                        exec_status = f"REJECTED_AI_GUARD ({verdict.decision}|{verdict.model_used}): {verdict.reason}"
                     else:
                         if verdict.risk_multiplier < 1.0:
                             qty_step = float(rules.get("qty_step", 0.001))
                             min_qty = float(rules.get("min_order_qty", qty_step))
                             min_notional = float(rules.get("min_notional_value", 5.0))
-
-                            from decimal import ROUND_DOWN
-                            from crypto_bot.risk_manager import _quantize_step
 
                             scaled_qty_str = _quantize_step(
                                 approval.quantity_float * verdict.risk_multiplier,
@@ -280,23 +311,11 @@ def main() -> None:
                                     f"setelah {verdict.decision} di bawah minimum Bybit"
                                 )
                                 signal_rows.append([
-                                    sig.signal_id,
-                                    sig.timestamp_utc,
-                                    sig.symbol,
-                                    sig.timeframe,
-                                    sig.current_price,
-                                    sig.prob_up,
-                                    sig.prob_down,
-                                    sig.predicted_direction,
-                                    sig.signal_strength,
-                                    sig.confidence_score,
-                                    sig.recommended_entry,
-                                    sig.stop_loss,
-                                    sig.take_profit,
-                                    sig.risk_reward,
-                                    sig.rank_score,
-                                    sig.model_version,
-                                    exec_status,
+                                    sig.signal_id, sig.timestamp_utc, sig.symbol, sig.timeframe,
+                                    sig.current_price, sig.prob_up, sig.prob_down, sig.predicted_direction,
+                                    sig.signal_strength, sig.confidence_score, sig.recommended_entry,
+                                    sig.stop_loss, sig.take_profit, sig.risk_reward, sig.rank_score,
+                                    sig.model_version, exec_status,
                                 ])
                                 continue
 
@@ -307,9 +326,22 @@ def main() -> None:
                                 approval.estimated_risk_usd * verdict.risk_multiplier, 2
                             )
 
-                        # 2. Kirim order ke Bybit & sertakan saldo terkini + alasan AI di Telegram
                         exec_res = exec_engine.execute_signal(sig, approval)
                         exec_status = f"{exec_res['status']} | AI:{verdict.decision} ({verdict.reason})"
+
+                        if exec_res.get("trigger_circuit_breaker"):
+                            cb_tripped = True
+                            cb_reason = f"CRITICAL PROTECTION FAILURE: {sig.symbol} ({exec_res['status']})"
+                            risk_state = risk_mgr.transition_circuit_breaker_state(risk_state, True, cb_reason)
+                            notifier.notify_risk_alert("UNPROTECTED POSITION / EMERGENCY CLOSE", cb_reason, risk_state)
+
+                        if exec_res.get("protection_status") == "SL_ONLY_TP_MISSING":
+                            notifier.notify_risk_alert(
+                                "TP MISSING (SL VERIFIED)",
+                                f"{sig.symbol}: SL terverifikasi tetapi TP gagal dipasang.",
+                                risk_state,
+                            )
+
                         if exec_res.get("executed"):
                             processed_ids.add(sig.signal_id)
                             open_positions = client.get_open_positions()
@@ -318,9 +350,7 @@ def main() -> None:
                             current_equity = latest_equity
 
                             exec_res["current_equity"] = latest_equity
-                            exec_res["ai_note"] = (
-                                f"{verdict.decision} [{verdict.model_used}]: {verdict.reason}"
-                            )
+                            exec_res["ai_note"] = f"{verdict.decision} [{verdict.model_used}]: {verdict.reason}"
                             notifier.notify_trade_opened(exec_res, usd_idr)
                             storage.append_unique_rows(
                                 "POSITION_HISTORY",
@@ -333,29 +363,22 @@ def main() -> None:
                 exec_status = f"BLOCKED_CB: {cb_reason}"
 
             signal_rows.append([
-                sig.signal_id,
-                sig.timestamp_utc,
-                sig.symbol,
-                sig.timeframe,
-                sig.current_price,
-                sig.prob_up,
-                sig.prob_down,
-                sig.predicted_direction,
-                sig.signal_strength,
-                sig.confidence_score,
-                sig.recommended_entry,
-                sig.stop_loss,
-                sig.take_profit,
-                sig.risk_reward,
-                sig.rank_score,
-                sig.model_version,
-                exec_status,
+                sig.signal_id, sig.timestamp_utc, sig.symbol, sig.timeframe,
+                sig.current_price, sig.prob_up, sig.prob_down, sig.predicted_direction,
+                sig.signal_strength, sig.confidence_score, sig.recommended_entry,
+                sig.stop_loss, sig.take_profit, sig.risk_reward, sig.rank_score,
+                sig.model_version, exec_status,
             ])
 
         storage.append_unique_rows("SIGNAL_HISTORY", signal_rows, id_col_index=0)
-        storage.upsert_key_values("RISK_STATE", risk_state)
 
-        # 9. Kirim Laporan Analisis & Ranking ke Telegram
+        # Update RISK_STATE dengan optimistic state_version check
+        ver_ok, ver_msg = storage.update_risk_state_if_version_matches(expected_version, risk_state)
+        if not ver_ok:
+            storage.log_system_event(execution_id, "WARN", "RiskState", "WARNING", ver_msg)
+            notifier.notify_risk_alert("RISK_STATE VERSION CONFLICT", ver_msg, risk_state)
+
+        # 10. Kirim Laporan Analisis & Ranking ke Telegram
         if ranked_signals:
             notifier.notify_market_analysis(ranked_signals, usd_idr, current_equity, len(open_positions))
 
@@ -369,6 +392,10 @@ def main() -> None:
         storage.log_system_event(execution_id, "FAILED", "Orchestrator", "ERROR", err_msg)
         notifier.notify_risk_alert("SYSTEM / API FAILURE", err_msg, {})
         raise
+    finally:
+        rel_ok, rel_msg = storage.release_execution_lock(execution_id)
+        if not rel_ok:
+            storage.log_system_event(execution_id, "WARN", "ExecutionLock", "WARNING", rel_msg)
 
 
 if __name__ == "__main__":

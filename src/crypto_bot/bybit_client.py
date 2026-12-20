@@ -5,7 +5,7 @@ import time
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
-from .config import LiveTradingGuardError, TradingConfig, enforce_ipv4
+from .config import ALLOWED_DEMO_ENDPOINTS, LiveTradingGuardError, TradingConfig, enforce_ipv4
 
 enforce_ipv4()
 
@@ -13,7 +13,8 @@ enforce_ipv4()
 class BybitV5Client:
     """
     Adapter REST API Bybit V5 dengan isolasi environment ketat (Demo vs Live),
-    tanda tangan HMAC-SHA256, dan dukungan exchange-native SL/TP.
+    validasi allowlist sebelum setiap order path, tanda tangan HMAC-SHA256,
+    dan dukungan exchange-native SL/TP serta reduce-only emergency close.
     """
 
     def __init__(self, cfg: TradingConfig):
@@ -33,6 +34,15 @@ class BybitV5Client:
         self.session.mount("https://", HTTPAdapter(max_retries=retries))
 
     def _guard_live_safety(self) -> None:
+        validated_url, _, _ = self.cfg.validate_environment()
+        if self.base_url != validated_url:
+            raise LiveTradingGuardError(
+                f"BLOCKED: base_url ({self.base_url}) tidak cocok dengan environment tervalidasi ({validated_url})."
+            )
+        if self.cfg.trading_mode == "BYBIT_DEMO" and self.base_url not in ALLOWED_DEMO_ENDPOINTS:
+            raise LiveTradingGuardError(
+                f"BLOCKED: Endpoint {self.base_url} tidak ada dalam allowlist Demo Trading."
+            )
         if self.base_url == self.cfg.bybit_live_url and not self.cfg.enable_live_trading:
             raise LiveTradingGuardError("BLOCKED: Akses ke endpoint Live ditolak oleh safety guard.")
 
@@ -92,27 +102,55 @@ class BybitV5Client:
 
     # --- ACCOUNT & INSTRUMENT INFO ---
     def get_usdt_wallet_balance(self) -> dict[str, float]:
+        """
+        Memisahkan field saldo dan margin Bybit V5 UNIFIED secara eksplisit.
+        Tidak pernah mengganti available_margin dengan wallet_balance secara diam-diam.
+        """
         res = self._request("GET", "/v5/account/wallet-balance", {"accountType": "UNIFIED", "coin": "USDT"})
-        account = res.get("list", [{}])[0]
+        account_list = res.get("list", [])
+        if not account_list:
+            return {
+                "equity": 0.0,
+                "wallet_balance": 0.0,
+                "available_margin": 0.0,
+                "available_to_withdraw": 0.0,
+                "initial_margin": 0.0,
+                "maintenance_margin": 0.0,
+                "unrealized_pnl": 0.0,
+            }
+
+        account = account_list[0]
         total_equity = float(account.get("totalEquity") or 0.0)
         total_avail = float(account.get("totalAvailableBalance") or 0.0)
+        total_im = float(account.get("totalInitialMargin") or 0.0)
+        total_mm = float(account.get("totalMaintenanceMargin") or 0.0)
 
         for c in account.get("coin", []):
             if c.get("coin") == "USDT":
                 equity = float(c.get("equity") or total_equity)
-                wallet_bal = float(c.get("walletBalance") or equity)
-                avail_coin = float(c.get("availableToWithdraw") or 0.0)
-                effective_margin = total_avail or avail_coin or wallet_bal or equity
+                wallet_bal = float(c.get("walletBalance") or 0.0)
+                avail_withdraw = float(c.get("availableToWithdraw") or 0.0)
+                im = float(c.get("totalPositionIM") or total_im)
+                mm = float(c.get("totalPositionMM") or total_mm)
+                upnl = float(c.get("unrealisedPnl") or 0.0)
+                available_margin = total_avail if total_avail > 0 else avail_withdraw
                 return {
                     "equity": equity,
                     "wallet_balance": wallet_bal,
-                    "available_to_withdraw": effective_margin,
-                    "unrealized_pnl": float(c.get("unrealisedPnl") or 0.0),
+                    "available_margin": available_margin,
+                    "available_to_withdraw": avail_withdraw,
+                    "initial_margin": im,
+                    "maintenance_margin": mm,
+                    "unrealized_pnl": upnl,
                 }
+
         return {
             "equity": total_equity,
-            "wallet_balance": total_equity,
-            "available_to_withdraw": total_avail or total_equity,
+            "wallet_balance": 0.0,
+            "available_margin": total_avail,
+            "available_to_withdraw": total_avail,
+            "initial_margin": total_im,
+            "maintenance_margin": total_mm,
             "unrealized_pnl": 0.0,
         }
 
@@ -172,7 +210,11 @@ class BybitV5Client:
         order_type: str = "Market",
         price: str | None = None,
         reduce_only: bool = False,
+        position_idx: int = 0,
     ) -> dict:
+        self._guard_live_safety()
+        if not self.cfg.allow_order_execution and not reduce_only:
+            raise LiveTradingGuardError("BLOCKED: ALLOW_ORDER_EXECUTION=false untuk order pembukaan posisi.")
         payload = {
             "category": "linear",
             "symbol": symbol,
@@ -182,6 +224,7 @@ class BybitV5Client:
             "orderLinkId": order_link_id,
             "timeInForce": "GTC" if order_type == "Limit" else "IOC",
             "reduceOnly": reduce_only,
+            "positionIdx": position_idx,
             "tpslMode": "Full",
             "stopLoss": stop_loss,
             "takeProfit": take_profit,
@@ -192,24 +235,41 @@ class BybitV5Client:
             payload["price"] = price
         return self._request("POST", "/v5/order/create", payload)
 
-    def set_trading_stop(self, symbol: str, stop_loss: str, take_profit: str) -> dict:
+    def set_trading_stop(
+        self,
+        symbol: str,
+        stop_loss: str = "",
+        take_profit: str = "",
+        position_idx: int = 0,
+    ) -> dict:
         """Memasang atau memperbaiki SL/TP pada posisi yang sudah terbuka (proteksi wajib)."""
-        return self._request(
-            "POST",
-            "/v5/position/trading-stop",
-            {
-                "category": "linear",
-                "symbol": symbol,
-                "stopLoss": stop_loss,
-                "takeProfit": take_profit,
-                "tpslMode": "Full",
-                "slTriggerBy": "MarkPrice",
-                "tpTriggerBy": "LastPrice",
-                "positionIdx": 0,
-            },
-        )
+        self._guard_live_safety()
+        payload = {
+            "category": "linear",
+            "symbol": symbol,
+            "tpslMode": "Full",
+            "slTriggerBy": "MarkPrice",
+            "tpTriggerBy": "LastPrice",
+            "positionIdx": position_idx,
+        }
+        if stop_loss:
+            payload["stopLoss"] = stop_loss
+        if take_profit:
+            payload["takeProfit"] = take_profit
+        return self._request("POST", "/v5/position/trading-stop", payload)
 
-    def close_position_market(self, symbol: str, current_side: str, qty: str, order_link_id: str) -> dict:
+    def close_position_market(
+        self,
+        symbol: str,
+        current_side: str,
+        qty: str,
+        order_link_id: str,
+        position_idx: int = 0,
+    ) -> dict:
+        """Menutup posisi secara reduce-only Market dengan positionIdx eksplisit."""
+        self._guard_live_safety()
+        if current_side not in ("Buy", "Sell"):
+            raise ValueError(f"Side posisi tidak valid untuk close: {current_side}")
         close_side = "Sell" if current_side == "Buy" else "Buy"
         return self._request(
             "POST",
@@ -222,7 +282,7 @@ class BybitV5Client:
                 "qty": qty,
                 "orderLinkId": order_link_id,
                 "reduceOnly": True,
-                "positionIdx": 0,
+                "positionIdx": position_idx,
             },
         )
 

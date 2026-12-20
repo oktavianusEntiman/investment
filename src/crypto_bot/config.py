@@ -15,9 +15,14 @@ enforce_ipv4()
 WIB = ZoneInfo("Asia/Jakarta")
 UTC = ZoneInfo("UTC")
 
+# Allowlist endpoint eksplisit (Demo Trading dan Testnet tidak saling menggantikan)
+ALLOWED_DEMO_ENDPOINTS: tuple[str, ...] = ("https://api-demo.bybit.com",)
+ALLOWED_LIVE_ENDPOINTS: tuple[str, ...] = ("https://api.bybit.com",)
+TESTNET_ENDPOINTS: tuple[str, ...] = ("https://api-testnet.bybit.com",)
+
 
 class LiveTradingGuardError(RuntimeError):
-    """Dilemparkan jika ada upaya menyentuh endpoint Live tanpa izin eksplisit."""
+    """Dilemparkan jika ada upaya menyentuh endpoint Live/Testnet/unknown tanpa izin eksplisit."""
 
 
 @dataclass(frozen=True)
@@ -81,36 +86,94 @@ class TradingConfig:
     long_prob_threshold: float = 62.0
     short_prob_threshold: float = 38.0
 
-    # Hard Regime & Trend Filters (digunakan bertahap pada Phase ML/Signal)
+    # AI Risk Guard Policy (Default: Fail-Closed)
+    ai_guard_enabled: bool = field(
+        default_factory=lambda: os.getenv("AI_GUARD_ENABLED", "true").strip().lower() == "true"
+    )
+    ai_guard_allow_skip_by_config: bool = field(
+        default_factory=lambda: os.getenv("AI_GUARD_ALLOW_SKIP", "false").strip().lower() == "true"
+    )
+    ai_guard_require_news: bool = field(
+        default_factory=lambda: os.getenv("AI_GUARD_REQUIRE_NEWS", "true").strip().lower() == "true"
+    )
+    gemini_model: str = field(
+        default_factory=lambda: os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+    )
+    gemini_max_retries: int = field(
+        default_factory=lambda: max(0, int(os.getenv("GEMINI_MAX_RETRIES", "2")))
+    )
+    gemini_initial_backoff_seconds: float = field(
+        default_factory=lambda: max(0.0, float(os.getenv("GEMINI_INITIAL_BACKOFF_SECONDS", "2")))
+    )
+    gemini_max_backoff_seconds: float = field(
+        default_factory=lambda: max(0.0, float(os.getenv("GEMINI_MAX_BACKOFF_SECONDS", "15")))
+    )
+    gemini_request_timeout_seconds: int = field(
+        default_factory=lambda: max(1, int(os.getenv("GEMINI_REQUEST_TIMEOUT_SECONDS", "30")))
+    )
+    gemini_cooldown_seconds: int = field(
+        default_factory=lambda: max(1, int(os.getenv("GEMINI_COOLDOWN_SECONDS", "300")))
+    )
+    gemini_max_total_duration_seconds: float = field(
+        default_factory=lambda: max(1.0, float(os.getenv("GEMINI_MAX_TOTAL_DURATION_SECONDS", "45")))
+    )
+
+    # Hard Regime & Trend Filters
     block_high_vol_chop: bool = True
     require_trend_alignment: bool = True
 
-    # Risk Management Parameters (Awal Simulasi)
+    # Risk Management Parameters (Awal Simulasi Demo)
     initial_capital: float = 1000.0
     risk_per_trade_pct: float = 0.5          # 0.5% per trade
+    max_aggregate_open_risk_pct: float = 1.0 # 1.0% total risiko terbuka seluruh posisi
     max_daily_loss_pct: float = 2.0          # 2.0% batas rugi harian
     max_total_drawdown_pct: float = 10.0     # 10.0% circuit breaker drawdown
     default_leverage: int = 1
     max_leverage: int = 2
     max_open_positions: int = 3
     max_position_per_symbol: int = 1
+    max_altcoin_positions: int = 2
+    max_total_notional_multiplier: float = 2.0  # Total notional <= 2x equity
     min_risk_reward_ratio: float = 1.5
     max_holding_time_hours: int = 4
     max_consecutive_losses: int = 3
     estimated_fee_rate: float = 0.00055      # 0.055% taker fee Bybit
     estimated_slippage_rate: float = 0.0005  # 0.05% buffer slippage
 
+    # Execution Safety & Lock Parameters
+    execution_lock_lease_seconds: int = 120
+    sl_install_max_retries: int = 3
+    emergency_close_max_retries: int = 2
+    allow_order_execution: bool = field(
+        default_factory=lambda: os.getenv("ALLOW_ORDER_EXECUTION", "true").strip().lower() == "true"
+    )
+
     def validate_environment(self) -> tuple[str, str, str]:
         """
-        Memvalidasi isolasi environment dan mengembalikan (base_url, api_key, api_secret).
-        Menolak keras segala akses Live kecuali diaktifkan secara eksplisit.
+        Memvalidasi isolasi environment dengan allowlist eksplisit dan mengembalikan
+        (base_url, api_key, api_secret).
+        Menolak keras endpoint Live, Testnet, maupun unknown pada mode BYBIT_DEMO.
         """
         if self.trading_mode == "BYBIT_DEMO":
+            normalized_url = self.bybit_demo_url.strip().rstrip("/")
+            if not normalized_url.startswith("https://"):
+                raise ValueError(f"BYBIT_DEMO_URL harus menggunakan https:// ({normalized_url})")
+            if normalized_url in ALLOWED_LIVE_ENDPOINTS:
+                raise LiveTradingGuardError(
+                    f"SAFETY GUARD: Endpoint Live ({normalized_url}) dilarang pada TRADING_MODE=BYBIT_DEMO."
+                )
+            if normalized_url in TESTNET_ENDPOINTS:
+                raise LiveTradingGuardError(
+                    f"SAFETY GUARD: Endpoint Testnet ({normalized_url}) bukan Bybit Demo Trading dan ditolak."
+                )
+            if normalized_url not in ALLOWED_DEMO_ENDPOINTS:
+                raise LiveTradingGuardError(
+                    f"SAFETY GUARD: Endpoint tidak dikenal ({normalized_url}). "
+                    f"Allowlist Demo: {ALLOWED_DEMO_ENDPOINTS}"
+                )
             if not self.bybit_demo_api_key or not self.bybit_demo_api_secret:
                 raise ValueError("BYBIT_DEMO_API_KEY atau BYBIT_DEMO_API_SECRET belum diatur.")
-            if not self.bybit_demo_url.startswith("https://"):
-                raise ValueError(f"BYBIT_DEMO_URL harus menggunakan https:// ({self.bybit_demo_url})")
-            return self.bybit_demo_url, self.bybit_demo_api_key, self.bybit_demo_api_secret
+            return normalized_url, self.bybit_demo_api_key, self.bybit_demo_api_secret
 
         if self.trading_mode == "BYBIT_LIVE":
             if not self.enable_live_trading:

@@ -1,7 +1,15 @@
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
 from .config import TradingConfig
 from .predictor import SignalPrediction
+
+# State Circuit Breaker Persisten
+CB_ACTIVE = "ACTIVE"
+CB_PAUSED = "PAUSED"
+CB_RECOVERY_REVIEW = "RECOVERY_REVIEW"
+CB_ACTIVE_AFTER_APPROVAL = "ACTIVE_AFTER_APPROVAL"
+VALID_CB_STATES = (CB_ACTIVE, CB_PAUSED, CB_RECOVERY_REVIEW, CB_ACTIVE_AFTER_APPROVAL)
 
 
 @dataclass
@@ -16,6 +24,7 @@ class RiskApproval:
     leverage: int = 1
     estimated_risk_usd: float = 0.0
     notional_value_usd: float = 0.0
+    aggregate_open_risk_usd: float = 0.0
 
 
 def _quantize_step(value: float, step: float, rounding=ROUND_DOWN) -> str:
@@ -25,14 +34,28 @@ def _quantize_step(value: float, step: float, rounding=ROUND_DOWN) -> str:
     return format(quantized.normalize(), "f")
 
 
+def estimate_position_open_risk_usd(pos: dict, fallback_risk_usd: float) -> float:
+    """Menghitung estimasi risiko stop-loss dari posisi terbuka berdasarkan data exchange."""
+    try:
+        size = float(pos.get("size") or 0.0)
+        avg_price = float(pos.get("avgPrice") or pos.get("entryPrice") or 0.0)
+        sl = float(pos.get("stopLoss") or 0.0)
+    except (TypeError, ValueError):
+        return fallback_risk_usd
+
+    if size > 0 and avg_price > 0 and sl > 0:
+        return abs(avg_price - sl) * size
+    # Fallback konservatif jika SL/harga tidak terbaca lengkap
+    return fallback_risk_usd
+
+
 class RiskManager:
     """
     Pengendali risiko wajib sebelum setiap order:
-    - Hard filter regime (HIGH_VOL_CHOP) & counter-trend alignment
+    - State machine circuit breaker persisten (tanpa auto-reset)
+    - Validasi margin ketat (tanpa fallback wallet_balance)
     - Position sizing berbasis risk budget (0.5% equity) & jarak SL + fee/slippage
-    - Daily loss limit (2%), Max drawdown (10%), Consecutive losses
-    - Batas eksposur & korelasi (BTC/ETH/altcoin)
-    - Circuit breaker menyeluruh
+    - Aggregate open SL risk (1.0% equity), total notional, BTC/altcoin & korelasi konservatif
     """
 
     def __init__(self, cfg: TradingConfig):
@@ -43,13 +66,32 @@ class RiskManager:
         current_equity: float,
         risk_state: dict[str, str],
         unprotected_positions: list[str],
+        reconciliation_failed: bool = False,
+        abnormal_execution_error: bool = False,
     ) -> tuple[bool, str]:
-        """Mengembalikan (is_tripped, reason)."""
-        if unprotected_positions:
-            return True, f"CIRCUIT BREAKER: Posisi tanpa SL/TP terdeteksi ({', '.join(unprotected_positions)})."
+        """Mengembalikan (is_tripped, reason). Tidak pernah auto-reset jika sudah PAUSED/tripped."""
+        if current_equity <= 0:
+            return True, "CIRCUIT BREAKER: Equity akun tidak valid (<= 0)."
 
-        if risk_state.get("circuit_breaker_tripped", "false").lower() == "true":
-            return True, f"CIRCUIT BREAKER AKTIF: {risk_state.get('pause_reason', 'Manual review diperlukan')}"
+        if unprotected_positions:
+            return True, f"CIRCUIT BREAKER: Posisi tanpa SL terdeteksi ({', '.join(unprotected_positions)})."
+
+        if reconciliation_failed:
+            return True, "CIRCUIT BREAKER: Kegagalan rekonsiliasi posisi dengan exchange."
+
+        if abnormal_execution_error:
+            return True, "CIRCUIT BREAKER: Kegagalan eksekusi abnormal terdeteksi."
+
+        stored_status = str(risk_state.get("trading_status", CB_ACTIVE)).strip().upper()
+        tripped_flag = str(risk_state.get("circuit_breaker_tripped", "false")).strip().lower() == "true"
+
+        if stored_status in (CB_PAUSED, CB_RECOVERY_REVIEW) or tripped_flag:
+            reason = risk_state.get("pause_reason") or "Manual review & recovery approval diperlukan."
+            return True, f"CIRCUIT BREAKER AKTIF ({stored_status}): {reason}"
+
+        if stored_status == CB_ACTIVE_AFTER_APPROVAL:
+            if not str(risk_state.get("recovery_approved_by", "")).strip():
+                return True, "CIRCUIT BREAKER AKTIF: ACTIVE_AFTER_APPROVAL tanpa recovery_approved_by."
 
         hwm = float(risk_state.get("high_water_mark", current_equity) or current_equity)
         hwm = max(hwm, current_equity)
@@ -78,6 +120,49 @@ class RiskManager:
             )
 
         return False, "OK"
+
+    def transition_circuit_breaker_state(
+        self,
+        risk_state: dict[str, str],
+        is_tripped: bool,
+        reason: str,
+    ) -> dict[str, str]:
+        """
+        Memperbarui state machine circuit breaker secara persisten dengan versioning & timestamp.
+        Tidak pernah melakukan auto-reset ke ACTIVE dari PAUSED/RECOVERY_REVIEW.
+        """
+        updated = dict(risk_state)
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        prev_status = str(updated.get("trading_status", CB_ACTIVE)).strip().upper()
+        prev_tripped = str(updated.get("circuit_breaker_tripped", "false")).strip().lower() == "true"
+
+        try:
+            version = int(updated.get("state_version", "0") or 0)
+        except ValueError:
+            version = 0
+
+        if is_tripped:
+            new_status = CB_RECOVERY_REVIEW if prev_status == CB_RECOVERY_REVIEW else CB_PAUSED
+            updated["trading_status"] = new_status
+            updated["circuit_breaker_tripped"] = "true"
+            updated["pause_reason"] = reason
+            if not prev_tripped or prev_status != new_status or updated.get("pause_reason") != reason:
+                updated["state_version"] = str(version + 1)
+                updated["state_updated_at_utc"] = now_iso
+        else:
+            if prev_status in (CB_PAUSED, CB_RECOVERY_REVIEW) or prev_tripped:
+                # Defense-in-depth: jangan pernah auto-reset
+                updated["trading_status"] = prev_status if prev_status in (CB_PAUSED, CB_RECOVERY_REVIEW) else CB_PAUSED
+                updated["circuit_breaker_tripped"] = "true"
+            else:
+                if prev_status != CB_ACTIVE_AFTER_APPROVAL:
+                    updated["trading_status"] = CB_ACTIVE
+                updated["circuit_breaker_tripped"] = "false"
+                updated["pause_reason"] = ""
+                if prev_status != updated["trading_status"]:
+                    updated["state_version"] = str(version + 1)
+                    updated["state_updated_at_utc"] = now_iso
+        return updated
 
     def validate_and_size_trade(
         self,
@@ -115,26 +200,55 @@ class RiskManager:
                 f"Batas maksimal {self.cfg.max_open_positions} posisi terbuka telah tercapai.",
             )
 
+        equity = float(wallet.get("equity") or 0.0)
+        # Jangan pernah fallback ke wallet_balance secara diam-diam
+        if "available_margin" in wallet:
+            available_margin = float(wallet.get("available_margin") or 0.0)
+        else:
+            available_margin = float(wallet.get("available_to_withdraw") or 0.0)
+
+        if equity <= 0 or available_margin <= 5.0:
+            return RiskApproval(
+                False,
+                f"Equity ({equity:.2f}) atau available_margin ({available_margin:.2f}) tidak mencukupi.",
+            )
+
+        # Eksposur simbol, directional, altcoin, total notional, dan aggregate open risk
+        risk_budget_usd = equity * (self.cfg.risk_per_trade_pct / 100.0)
+        max_aggregate_risk_usd = equity * (self.cfg.max_aggregate_open_risk_pct / 100.0)
+
         same_dir_count = 0
+        altcoin_count = 0
+        total_notional_open = 0.0
+        aggregate_open_risk = 0.0
+
         for pos in open_positions:
-            if pos.get("symbol") == signal.symbol:
+            pos_sym = str(pos.get("symbol", "")).upper()
+            if pos_sym == signal.symbol.upper():
                 return RiskApproval(False, f"Posisi pada {signal.symbol} sudah terbuka.")
             pos_dir = "LONG" if pos.get("side") == "Buy" else "SHORT"
             if pos_dir == signal.predicted_direction:
                 same_dir_count += 1
+            if pos_sym and pos_sym != "BTCUSDT":
+                altcoin_count += 1
 
+            pos_size = float(pos.get("size") or 0.0)
+            pos_mark = float(pos.get("markPrice") or pos.get("avgPrice") or 0.0)
+            total_notional_open += pos_size * pos_mark
+            aggregate_open_risk += estimate_position_open_risk_usd(pos, fallback_risk_usd=risk_budget_usd)
+
+        # Konservatif: perlakukan aset searah (BTC/ETH/altcoin) sebagai berkorelasi tinggi
         if same_dir_count >= 2:
             return RiskApproval(
                 False,
                 f"Batas eksposur korelasi: sudah ada {same_dir_count} posisi {signal.predicted_direction} aktif.",
             )
 
-        equity = wallet.get("equity", 0.0)
-        available_margin = wallet.get("available_to_withdraw", 0.0)
-        if available_margin <= 0:
-            available_margin = wallet.get("wallet_balance", equity)
-        if equity <= 0 or available_margin <= 5.0:
-            return RiskApproval(False, "Equity atau available margin tidak mencukupi.")
+        if signal.symbol.upper() != "BTCUSDT" and altcoin_count >= self.cfg.max_altcoin_positions:
+            return RiskApproval(
+                False,
+                f"Batas eksposur altcoin tercapai ({altcoin_count} >= {self.cfg.max_altcoin_positions}).",
+            )
 
         tick_size = instrument_rules["tick_size"]
         qty_step = instrument_rules["qty_step"]
@@ -154,7 +268,6 @@ class RiskManager:
         if signal.predicted_direction == "SHORT" and not (tp_f < entry_f < sl_f):
             return RiskApproval(False, "Level SL/Entry/TP SHORT tidak valid setelah pembulatan tick.")
 
-        risk_budget_usd = equity * (self.cfg.risk_per_trade_pct / 100.0)
         sl_distance = abs(entry_f - sl_f)
         friction_per_unit = entry_f * (
             (2 * self.cfg.estimated_fee_rate) + (2 * self.cfg.estimated_slippage_rate)
@@ -180,11 +293,26 @@ class RiskManager:
                 f"Ukuran posisi ({qty_str} / ${notional:.2f}) di bawah minimum kontrak Bybit.",
             )
 
+        max_total_notional = equity * self.cfg.max_total_notional_multiplier
+        if (total_notional_open + notional) > max_total_notional:
+            return RiskApproval(
+                False,
+                f"Total notional (${total_notional_open + notional:.2f}) melebihi batas (${max_total_notional:.2f}).",
+            )
+
         estimated_risk = round(qty_f * effective_risk_per_unit, 2)
         if estimated_risk > (risk_budget_usd * 1.15):
             return RiskApproval(
                 False,
                 f"Estimasi risiko (${estimated_risk}) melebihi risk budget (${risk_budget_usd:.2f}).",
+            )
+
+        projected_aggregate_risk = round(aggregate_open_risk + estimated_risk, 2)
+        if projected_aggregate_risk > (max_aggregate_risk_usd * 1.05):
+            return RiskApproval(
+                False,
+                f"Aggregate open risk (${projected_aggregate_risk:.2f}) melebihi batas "
+                f"{self.cfg.max_aggregate_open_risk_pct}% equity (${max_aggregate_risk_usd:.2f}).",
             )
 
         return RiskApproval(
@@ -198,4 +326,5 @@ class RiskManager:
             leverage=leverage,
             estimated_risk_usd=estimated_risk,
             notional_value_usd=round(notional, 2),
+            aggregate_open_risk_usd=projected_aggregate_risk,
         )
