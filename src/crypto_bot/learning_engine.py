@@ -55,6 +55,226 @@ def parse_sheet_timestamp_to_utc(raw_ts: str) -> datetime | None:
         return None
 
 
+def build_walk_forward_splits(
+    df: pd.DataFrame,
+    n_splits: int = 3,
+    train_ratio_start: float = 0.5,
+    purge_hours: int = 4,
+) -> list[tuple[pd.DataFrame, pd.DataFrame]]:
+    """
+    Membuat split chronological expanding-window walk-forward tanpa random shuffling
+    dan dengan purge gap antar train dan validation untuk mencegah leakage antar simbol.
+    """
+    if df is None or df.empty or "timestamp_utc" not in df.columns or n_splits < 1:
+        return []
+
+    unique_ts = sorted(df["timestamp_utc"].unique())
+    n_ts = len(unique_ts)
+    start_idx = int(n_ts * train_ratio_start)
+    remaining = n_ts - start_idx
+    val_step = remaining // n_splits
+    if val_step < 1:
+        return []
+
+    splits: list[tuple[pd.DataFrame, pd.DataFrame]] = []
+    for i in range(n_splits):
+        val_start_idx = start_idx + (i * val_step)
+        val_end_idx = n_ts if i == n_splits - 1 else start_idx + ((i + 1) * val_step)
+        split_ts = unique_ts[val_start_idx]
+        val_end_ts = unique_ts[val_end_idx - 1]
+        purge_cutoff = split_ts - pd.Timedelta(hours=purge_hours)
+
+        train_df = df[df["timestamp_utc"] <= purge_cutoff]
+        val_df = df[(df["timestamp_utc"] >= split_ts) & (df["timestamp_utc"] <= val_end_ts)]
+        if not train_df.empty and not val_df.empty:
+            splits.append((train_df, val_df))
+
+    return splits
+
+
+def evaluate_probability_calibration(
+    y_true: np.ndarray | pd.Series,
+    probs: np.ndarray | pd.Series,
+    n_bins: int = 5,
+) -> dict:
+    """
+    Mengevaluasi kualitas kalibrasi probabilitas menggunakan Brier score dan
+    reliability per probability bucket. Tidak memaksa kalibrasi ulang bila sampel kecil.
+    """
+    y_arr = np.asarray(y_true, dtype=float)
+    p_arr = np.clip(np.asarray(probs, dtype=float), 0.0, 1.0)
+    if len(y_arr) == 0 or len(y_arr) != len(p_arr):
+        return {"brier_score": None, "sample_count": 0, "buckets": []}
+
+    brier = round(float(brier_score_loss(y_arr, p_arr)), 4)
+    edges = np.linspace(0.0, 1.0, n_bins + 1)
+    buckets: list[dict] = []
+
+    for i in range(n_bins):
+        low, high = edges[i], edges[i + 1]
+        mask = (p_arr >= low) & (p_arr <= high if i == n_bins - 1 else p_arr < high)
+        count = int(mask.sum())
+        if count == 0:
+            continue
+        avg_pred = float(p_arr[mask].mean())
+        obs_rate = float(y_arr[mask].mean())
+        buckets.append({
+            "range": f"{low:.2f}-{high:.2f}",
+            "count": count,
+            "avg_predicted_prob": round(avg_pred, 4),
+            "observed_up_rate": round(obs_rate, 4),
+            "gap": round(obs_rate - avg_pred, 4),
+        })
+
+    return {
+        "brier_score": brier,
+        "sample_count": int(len(y_arr)),
+        "buckets": buckets,
+    }
+
+
+def simulate_trades_realistic(
+    df: pd.DataFrame,
+    probs: np.ndarray | pd.Series,
+    horizon_bars: int = 3,
+    long_threshold: float = 0.62,
+    short_threshold: float = 0.38,
+    sl_atr_mult: float = 1.2,
+    tp_atr_mult: float = 2.0,
+    fee_bps_per_side: float = 5.5,
+    slippage_bps_per_side: float = 3.0,
+    funding_bps_per_8h: float = 1.0,
+) -> dict:
+    """
+    Simulasi trading realistis per simbol (tanpa overlapping position per simbol)
+    dengan SL/TP, fee taker, slippage, dan funding cost.
+    Jika SL dan TP sama-sama tersentuh dalam 1 bar, diasumsikan SL terkena lebih dulu (konservatif).
+    """
+    if df is None or df.empty or len(df) != len(probs):
+        return {
+            "trades": 0,
+            "win_rate": 0.0,
+            "net_expectancy_r": 0.0,
+            "profit_factor": 0.0,
+            "max_drawdown_r": 0.0,
+            "avg_win_r": 0.0,
+            "avg_loss_r": 0.0,
+            "by_symbol": {},
+        }
+
+    sim_df = df.copy().reset_index(drop=True)
+    sim_df["_prob_up"] = np.asarray(probs, dtype=float)
+    if "symbol" not in sim_df.columns:
+        sim_df["symbol"] = "UNKNOWN"
+
+    cost_rate_rt = 2.0 * (fee_bps_per_side + slippage_bps_per_side) / 10000.0
+    funding_per_bar = (funding_bps_per_8h / 10000.0) / 8.0
+
+    trade_results: list[tuple[str, float]] = []
+
+    for sym, grp in sim_df.groupby("symbol", sort=False):
+        grp = grp.sort_values("timestamp_utc").reset_index(drop=True)
+        n = len(grp)
+        idx = 0
+        while idx < n - horizon_bars:
+            row = grp.iloc[idx]
+            p_up = float(row["_prob_up"])
+            if p_up >= long_threshold:
+                direction = "LONG"
+            elif p_up <= short_threshold:
+                direction = "SHORT"
+            else:
+                idx += 1
+                continue
+
+            entry = float(row["close"])
+            atr = float(row.get("atr_14", 0.0))
+            if entry <= 0 or atr <= 0:
+                idx += 1
+                continue
+
+            risk_dist = sl_atr_mult * atr
+            reward_dist = tp_atr_mult * atr
+            if direction == "LONG":
+                sl = entry - risk_dist
+                tp = entry + reward_dist
+            else:
+                sl = entry + risk_dist
+                tp = entry - reward_dist
+
+            exit_price = float(grp.iloc[idx + horizon_bars]["close"])
+            bars_held = horizon_bars
+            for step in range(1, horizon_bars + 1):
+                bar = grp.iloc[idx + step]
+                high = float(bar["high"])
+                low = float(bar["low"])
+                if direction == "LONG":
+                    sl_hit = low <= sl
+                    tp_hit = high >= tp
+                else:
+                    sl_hit = high >= sl
+                    tp_hit = low <= tp
+
+                if sl_hit:
+                    exit_price = sl
+                    bars_held = step
+                    break
+                if tp_hit:
+                    exit_price = tp
+                    bars_held = step
+                    break
+
+            raw_ret = (exit_price - entry) / entry if direction == "LONG" else (entry - exit_price) / entry
+            net_ret = raw_ret - cost_rate_rt - (funding_per_bar * bars_held)
+            r_multiple = net_ret / (risk_dist / entry)
+            trade_results.append((str(sym), r_multiple))
+            idx += bars_held  # hindari overlapping position pada simbol yang sama
+
+    if not trade_results:
+        return {
+            "trades": 0,
+            "win_rate": 0.0,
+            "net_expectancy_r": 0.0,
+            "profit_factor": 0.0,
+            "max_drawdown_r": 0.0,
+            "avg_win_r": 0.0,
+            "avg_loss_r": 0.0,
+            "by_symbol": {},
+        }
+
+    r_vals = np.array([r for _, r in trade_results], dtype=float)
+    wins = r_vals[r_vals > 0]
+    losses = r_vals[r_vals <= 0]
+    gross_profit = float(wins.sum()) if len(wins) else 0.0
+    gross_loss = float(abs(losses.sum())) if len(losses) else 0.0
+    profit_factor = round(gross_profit / gross_loss, 4) if gross_loss > 0 else float("inf")
+
+    equity = np.cumsum(r_vals)
+    peaks = np.maximum.accumulate(np.insert(equity, 0, 0.0))[1:]
+    drawdowns = peaks - equity
+    max_dd = round(float(drawdowns.max()), 4) if len(drawdowns) else 0.0
+
+    by_symbol: dict[str, dict] = {}
+    for sym in sorted({s for s, _ in trade_results}):
+        sr = np.array([r for s, r in trade_results if s == sym], dtype=float)
+        by_symbol[sym] = {
+            "trades": int(len(sr)),
+            "win_rate": round(float((sr > 0).mean()), 4),
+            "net_expectancy_r": round(float(sr.mean()), 4),
+        }
+
+    return {
+        "trades": int(len(r_vals)),
+        "win_rate": round(float((r_vals > 0).mean()), 4),
+        "net_expectancy_r": round(float(r_vals.mean()), 4),
+        "profit_factor": profit_factor,
+        "max_drawdown_r": max_dd,
+        "avg_win_r": round(float(wins.mean()), 4) if len(wins) else 0.0,
+        "avg_loss_r": round(float(losses.mean()), 4) if len(losses) else 0.0,
+        "by_symbol": by_symbol,
+    }
+
+
 class LearningEngine:
     """
     Mesin evaluasi outcome sinyal & retraining LightGBM tervalidasi:
