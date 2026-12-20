@@ -60,11 +60,19 @@ class TestConfigAndMarketData(unittest.TestCase):
         self.assertIn("Stale data", err or "")
 
     def test_compute_technical_features_target_nan_on_last_3_rows(self):
-        df = _make_sample_ohlcv(70)
-        df["timestamp_utc"] = pd.to_datetime(df["start_ms"], unit="ms", utc=True)
-        feat = compute_technical_features(df)
-        self.assertTrue(feat["target"].iloc[-3:].isna().all())
-        self.assertTrue(feat["target"].iloc[:-3].notna().all())
+        ts = pd.date_range("2026-12-01", periods=100, freq="1h", tz="UTC")
+        closes = np.linspace(100.0, 150.0, 100)
+        df = pd.DataFrame({
+            "timestamp_utc": ts,
+            "open": closes,
+            "high": closes + 1.0,
+            "low": closes - 1.0,
+            "close": closes,
+            "volume": np.full(100, 1000.0),
+        })
+        feat = compute_technical_features(df, horizon_hours=72)
+        self.assertTrue(feat["target"].iloc[-72:].isna().all())
+        self.assertTrue(feat["target"].iloc[:-72].notna().all())
         self.assertTrue(set(feat["target"].dropna().unique()).issubset({0.0, 1.0}))
 
 

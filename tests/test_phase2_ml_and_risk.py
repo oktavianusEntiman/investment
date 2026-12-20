@@ -95,15 +95,21 @@ class TestPhase2MLAndRisk(unittest.TestCase):
         probs = np.array([0.1, 0.2, 0.8, 0.9, 0.7, 0.3])
         report = evaluate_probability_calibration(y_true, probs, n_bins=5)
         self.assertLess(report["brier_score"], 0.1)
+        self.assertIn("baseline_brier_score", report)
+        self.assertFalse(report["applied_to_production"])
         self.assertEqual(report["sample_count"], 6)
         self.assertGreaterEqual(len(report["buckets"]), 2)
+        self.assertTrue(all(b["insufficient_sample"] for b in report["buckets"]))
 
     def test_simulate_trades_realistic_conservative_sl_and_costs(self):
         ts = pd.date_range("2026-12-01", periods=6, freq="1h", tz="UTC")
-        # Bar 1 touches both SL (98.8) and TP (102.0) -> must assume SL hit first
+        # Sinyal bar 0 (0.80) -> entry next-bar open di bar 1.
+        # Bar 1 touches both SL (98.8) and TP (102.0) -> must assume SL hit first,
+        # lalu next eligible bar adalah bar 2 (0.50 / NEUTRAL) -> hanya 1 trade (no overlap).
         df = pd.DataFrame({
             "timestamp_utc": ts,
             "symbol": ["BTCUSDT"] * 6,
+            "open": [100.0, 100.0, 100.0, 100.0, 100.0, 100.0],
             "close": [100.0, 100.0, 100.0, 100.0, 100.0, 100.0],
             "high": [100.0, 105.0, 100.0, 100.0, 100.0, 100.0],
             "low": [100.0, 95.0, 100.0, 100.0, 100.0, 100.0],
@@ -120,9 +126,12 @@ class TestPhase2MLAndRisk(unittest.TestCase):
             slippage_bps_per_side=3.0,
             funding_bps_per_8h=1.0,
         )
-        self.assertEqual(res["trades"], 2)
+        self.assertEqual(res["trades"], 1)
         self.assertLess(res["net_expectancy_r"], 0.0)
         self.assertIn("BTCUSDT", res["by_symbol"])
+        self.assertEqual(res["assumptions"]["entry_reference"], "next_bar_open")
+        self.assertFalse(res["assumptions"]["funding_is_historical_exchange_data"])
+
 
     def test_horizon_label_alignment_24h_72h_120h_and_missing_candle(self):
         ts = pd.date_range("2026-11-01", periods=160, freq="1h", tz="UTC")
@@ -175,6 +184,17 @@ class TestPhase2MLAndRisk(unittest.TestCase):
         approved_ok, reasons_ok = evaluate_promotion_gate(strong_metrics, self.cfg, min_trades=30, min_windows=2)
         self.assertTrue(approved_ok)
         self.assertEqual(reasons_ok, [])
+
+        nan_metrics = dict(strong_metrics, brier_score=float("nan"))
+        approved_nan, reasons_nan = evaluate_promotion_gate(nan_metrics, self.cfg, min_trades=30, min_windows=2)
+        self.assertFalse(approved_nan)
+        self.assertTrue(any("brier_score" in r for r in reasons_nan))
+
+        none_metrics = dict(strong_metrics, roc_auc=None)
+        approved_none, reasons_none = evaluate_promotion_gate(none_metrics, self.cfg, min_trades=30, min_windows=2)
+        self.assertFalse(approved_none)
+        self.assertTrue(any("roc_auc" in r for r in reasons_none))
+
 
 
 if __name__ == "__main__":
