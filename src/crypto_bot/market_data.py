@@ -200,18 +200,19 @@ def compute_technical_features(
     Menghitung indikator teknikal (EMA 9/21, RSI 14, MACD, Momentum, ATR 14, Bollinger Bands,
     Volume, Support/Resistance) serta konfirmasi Multi-Timeframe 4h tanpa look-ahead bias.
 
-    PERBAIKAN PHASE 2:
+    PERBAIKAN STEP 1:
     - Horizon prediksi dapat dikonfigurasi (default 72 jam / 3 hari; rentang 24-120 jam).
-    - Target training menggunakan pencocokan timestamp UTC eksak (t + horizon_hours) sehingga
-      missing candle maupun incomplete future window selalu menghasilkan NaN (tidak diam-diam
-      terkonversi menjadi label salah atau 0).
+    - Target training HANYA menggunakan pencocokan timestamp UTC eksak (t + horizon_hours)
+      sehingga missing candle maupun incomplete future window selalu menghasilkan NaN.
+    - Tidak melakukan positional shift(-horizon_hours) jika timestamp_utc tidak tersedia.
     - Duplicate timestamp dibersihkan dan diurutkan ascending sebelum perhitungan fitur/target.
     """
     if horizon_hours < 24 or horizon_hours > 120:
         raise ValueError(f"horizon_hours harus di rentang 24-120 (1-5 hari), diterima: {horizon_hours}")
 
     data = df_1h.copy()
-    if "timestamp_utc" in data.columns:
+    has_ts = "timestamp_utc" in data.columns
+    if has_ts:
         data["timestamp_utc"] = pd.to_datetime(data["timestamp_utc"], utc=True)
         data = data.drop_duplicates(subset=["timestamp_utc"]).sort_values("timestamp_utc").reset_index(drop=True)
 
@@ -270,8 +271,10 @@ def compute_technical_features(
     data["sr_position"] = (data["close"] - sup_24) / ((res_24 - sup_24) + 1e-9)
 
     # Multi-Timeframe 4H alignment (hanya menggunakan candle 4h yang SUDAH tutup sebelum candle 1h)
-    if df_4h is not None and len(df_4h) >= 30:
+    if has_ts and df_4h is not None and len(df_4h) >= 30 and "timestamp_utc" in df_4h.columns:
         htf = df_4h.copy()
+        htf["timestamp_utc"] = pd.to_datetime(htf["timestamp_utc"], utc=True)
+        htf = htf.drop_duplicates(subset=["timestamp_utc"]).sort_values("timestamp_utc").reset_index(drop=True)
         htf["htf_ema9"] = htf["close"].ewm(span=9, adjust=False).mean()
         htf["htf_ema21"] = htf["close"].ewm(span=21, adjust=False).mean()
         htf["htf_trend"] = (htf["htf_ema9"] - htf["htf_ema21"]) / (htf["htf_ema21"] + 1e-9)
@@ -290,17 +293,21 @@ def compute_technical_features(
     else:
         data["htf_4h_trend"] = 0.0
 
-    # Target Training: pencocokan timestamp UTC eksak (t + horizon_hours) agar aman terhadap missing candle
-    if "timestamp_utc" in data.columns:
+    # Target Training: HANYA pencocokan timestamp UTC eksak (t + horizon_hours)
+    if has_ts:
         close_by_ts = data.set_index("timestamp_utc")["close"]
         future_ts = data["timestamp_utc"] + pd.Timedelta(hours=horizon_hours)
         future_close = future_ts.map(close_by_ts)
+        data["target"] = np.where(
+            future_close.notna(),
+            (future_close > data["close"]).astype(float),
+            np.nan,
+        )
     else:
-        future_close = data["close"].shift(-horizon_hours)
+        logger.warning(
+            "compute_technical_features: kolom timestamp_utc tidak ditemukan; target diset NaN untuk mencegah positional leakage."
+        )
+        data["target"] = np.nan
 
-    data["target"] = np.where(
-        future_close.notna(),
-        (future_close > data["close"]).astype(float),
-        np.nan,
-    )
     return data
+

@@ -124,8 +124,17 @@ class CryptoPredictor:
             prob_up = float(self.active_model.predict_proba(X_latest)[0][1]) * 100.0
             version_used = self.model_version
         else:
-            horizon_hours = getattr(self.cfg, "prediction_horizon_hours", 72)
-            train_df = clean_df.iloc[:-horizon_hours].dropna(subset=FEATURE_COLUMNS + ["target"])
+            horizon_hours = int(getattr(self.cfg, "prediction_horizon_hours", 72))
+            if "timestamp_utc" not in clean_df.columns:
+                logger.warning(
+                    "predict_symbol(%s): kolom timestamp_utc tidak tersedia untuk online fallback training.",
+                    symbol,
+                )
+                return None
+            latest_ts = pd.to_datetime(latest["timestamp_utc"], utc=True)
+            cutoff_ts = latest_ts - pd.Timedelta(hours=horizon_hours)
+            ts_series = pd.to_datetime(clean_df["timestamp_utc"], utc=True)
+            train_df = clean_df[ts_series <= cutoff_ts].dropna(subset=FEATURE_COLUMNS + ["target"])
             if len(train_df) < 50 or train_df["target"].nunique() < 2:
                 return None
             model = lgb.LGBMClassifier(
@@ -140,6 +149,7 @@ class CryptoPredictor:
             model.fit(train_df[FEATURE_COLUMNS], train_df["target"])
             prob_up = float(model.predict_proba(X_latest)[0][1]) * 100.0
             version_used = "lgbm-online-fallback-v1.0"
+
 
         prob_down = round(100.0 - prob_up, 2)
         prob_up = round(prob_up, 2)
@@ -194,13 +204,14 @@ class CryptoPredictor:
         vol_bonus = min(15.0, max(-5.0, (vol_ratio - 1.0) * 10.0))
         rank_score = round((confidence * 0.55) + (rr_ratio * 10.0) + regime_bonus + vol_bonus, 2)
 
-        bar_ts = pd.to_datetime(latest["timestamp_utc"]).strftime("%Y%m%d%H%M")
-        now_utc = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+        bar_dt = pd.to_datetime(latest["timestamp_utc"], utc=True)
+        bar_ts = bar_dt.strftime("%Y%m%d%H%M")
+        signal_candle_utc = bar_dt.strftime("%Y-%m-%d %H:%M:%S UTC")
         signal_id = f"SIG-{symbol}-{bar_ts}-{direction}"
 
         return SignalPrediction(
             signal_id=signal_id,
-            timestamp_utc=now_utc,
+            timestamp_utc=signal_candle_utc,
             symbol=symbol,
             timeframe="1h",
             current_price=close_price,
@@ -221,6 +232,7 @@ class CryptoPredictor:
             rank_score=rank_score,
             model_version=version_used,
         )
+
 
     def rank_signals(self, predictions: list[SignalPrediction]) -> list[SignalPrediction]:
         return sorted(predictions, key=lambda s: s.rank_score, reverse=True)

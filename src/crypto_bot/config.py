@@ -169,25 +169,37 @@ class TradingConfig:
         Menolak keras endpoint Live, Testnet, maupun unknown pada mode BYBIT_DEMO.
         """
         if self.trading_mode == "BYBIT_DEMO":
-            normalized_url = self.bybit_demo_url.strip().rstrip("/")
-            if not normalized_url.startswith("https://"):
-                raise ValueError(f"BYBIT_DEMO_URL harus menggunakan https:// ({normalized_url})")
-            if normalized_url in ALLOWED_LIVE_ENDPOINTS:
+            allowed_demo_urls = {"https://api-demo.bybit.com"}
+
+            # Baca allowlist tambahan dari env/secret jika ada (bisa dipisah koma)
+            extra_allowlist = os.getenv("BYBIT_DEMO_ALLOWLIST", "").strip()
+            if extra_allowlist:
+                for item in extra_allowlist.split(","):
+                    cleaned = item.strip().rstrip("/")
+                    if cleaned.startswith("https://"):
+                        allowed_demo_urls.add(cleaned)
+
+            base_url = self.bybit_demo_url.rstrip("/")
+
+            # Tetap blokir tegas endpoint live/testnet
+            blocked_hosts = ("api.bybit.com", "api-testnet.bybit.com")
+            if any(h in base_url for h in blocked_hosts):
                 raise LiveTradingGuardError(
-                    f"SAFETY GUARD: Endpoint Live ({normalized_url}) dilarang pada TRADING_MODE=BYBIT_DEMO."
+                    f"SAFETY GUARD: Endpoint live/testnet dilarang di mode DEMO ({base_url})."
                 )
-            if normalized_url in TESTNET_ENDPOINTS:
+
+            if base_url not in allowed_demo_urls:
                 raise LiveTradingGuardError(
-                    f"SAFETY GUARD: Endpoint Testnet ({normalized_url}) bukan Bybit Demo Trading dan ditolak."
+                    f"SAFETY GUARD: Endpoint tidak dikenal ({base_url}). "
+                    f"Allowlist Demo: {tuple(sorted(allowed_demo_urls))}"
                 )
-            if normalized_url not in ALLOWED_DEMO_ENDPOINTS:
-                raise LiveTradingGuardError(
-                    f"SAFETY GUARD: Endpoint tidak dikenal ({normalized_url}). "
-                    f"Allowlist Demo: {ALLOWED_DEMO_ENDPOINTS}"
-                )
+
             if not self.bybit_demo_api_key or not self.bybit_demo_api_secret:
                 raise ValueError("BYBIT_DEMO_API_KEY atau BYBIT_DEMO_API_SECRET belum diatur.")
-            return normalized_url, self.bybit_demo_api_key, self.bybit_demo_api_secret
+
+            return base_url, self.bybit_demo_api_key, self.bybit_demo_api_secret
+
+
 
         if self.trading_mode == "BYBIT_LIVE":
             if not self.enable_live_trading:
