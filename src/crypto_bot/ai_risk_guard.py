@@ -14,6 +14,8 @@ from .predictor import SignalPrediction
 
 logger = get_logger("crypto_bot.ai_risk_guard")
 
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+
 AI_GUARD_SYSTEM_PROMPT = """ROLE: CRYPTO FUTURES RISK & CATALYST GATEKEEPER
 Tugas: Evaluasi apakah sinyal teknikal LightGBM aman dieksekusi atau harus di-VETO / diperkecil risikonya berdasarkan berita/katalis terkini.
 Aturan:
@@ -31,6 +33,7 @@ STATE_API_ERROR = "API_ERROR"
 STATE_SKIPPED_BY_CONFIG = "SKIPPED_BY_CONFIGURATION"
 
 # Kategori error terstruktur Gemini API
+ERR_MODEL_UNAVAILABLE = "MODEL_UNAVAILABLE"
 ERR_RATE_LIMITED = "RATE_LIMITED"
 ERR_QUOTA_EXHAUSTED = "QUOTA_EXHAUSTED"
 ERR_SERVICE_UNAVAILABLE = "SERVICE_UNAVAILABLE"
@@ -42,6 +45,7 @@ ERR_UNKNOWN_API_ERROR = "UNKNOWN_API_ERROR"
 
 # State ketersediaan Gemini API (TERPISAH dari trading circuit breaker)
 GEMINI_AVAILABLE = "AVAILABLE"
+GEMINI_MODEL_UNAVAILABLE = "MODEL_UNAVAILABLE"
 GEMINI_RATE_LIMITED = "RATE_LIMITED"
 GEMINI_QUOTA_EXHAUSTED = "QUOTA_EXHAUSTED"
 GEMINI_TEMP_UNAVAILABLE = "TEMPORARILY_UNAVAILABLE"
@@ -54,6 +58,16 @@ _QUOTA_KEYWORDS = (
     "daily limit",
     "resource exhausted",
     "limit: 0",
+)
+
+_MODEL_ERROR_KEYWORDS = (
+    "not found",
+    "is not supported",
+    "does not exist",
+    "unknown model",
+    "invalid model",
+    "deprecated",
+    "model_not_found",
 )
 
 
@@ -111,8 +125,9 @@ class AIGuardVerdict:
 class AIRiskGuard:
     """
     Fail-closed AI Risk & News Guard dengan:
-    - Klasifikasi error terstruktur Gemini API (rate limit vs quota exhaustion vs auth vs timeout/5xx)
+    - Klasifikasi error terstruktur Gemini API (model unavailable, auth, rate limit, quota, timeout, 5xx, invalid response)
     - Bounded exponential backoff dengan jitter & dukungan Retry-After
+    - Validasi konektivitas & kemampuan generateContent model
     - State ketersediaan & cooldown Gemini terpisah dari trading circuit breaker
     - Tidak pernah melakukan implicit approval saat gagal
     - Tidak pernah membocorkan API key ke log/pesan
@@ -128,13 +143,15 @@ class AIRiskGuard:
         request_timeout_seconds: int = 30,
         cooldown_seconds: int = 300,
         max_total_duration_seconds: float = 45.0,
-        model_name: str = "gemini-2.5-flash",
+        model_name: str | None = None,
         enabled: bool = True,
         allow_skip_by_config: bool = False,
         require_news: bool = True,
         api_key: str | None = None,
     ):
         self.api_key = (os.getenv("GEMINI_API_KEY", "") if api_key is None else api_key).strip()
+        env_model = os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip()
+        self.model_name = (model_name if model_name else env_model).strip() or DEFAULT_GEMINI_MODEL
         self.cache_ttl = cache_ttl_seconds
         self.max_retries = max_retries if max_ai_attempts is None else max(0, int(max_ai_attempts) - 1)
         self.initial_backoff_seconds = max(0.0, float(initial_backoff_seconds))
@@ -142,7 +159,6 @@ class AIRiskGuard:
         self.request_timeout_seconds = max(1, int(request_timeout_seconds))
         self.cooldown_seconds = max(1, int(cooldown_seconds))
         self.max_total_duration_seconds = max(1.0, float(max_total_duration_seconds))
-        self.model_name = (model_name or "gemini-2.5-flash").strip()
         self.enabled = enabled
         self.allow_skip_by_config = allow_skip_by_config
         self.require_news = require_news
@@ -174,6 +190,14 @@ class AIRiskGuard:
         if status_code in (401, 403) or "api key not valid" in lowered or "unauthenticated" in lowered:
             return GeminiErrorInfo(
                 ERR_AUTHENTICATION_ERROR, status_code, err_code, err_msg,
+                retry_after, self.model_name, request_id, ts_iso, retryable=False,
+            )
+
+        if status_code == 404 or (
+            status_code == 400 and any(k in lowered for k in _MODEL_ERROR_KEYWORDS)
+        ):
+            return GeminiErrorInfo(
+                ERR_MODEL_UNAVAILABLE, status_code, err_code, err_msg,
                 retry_after, self.model_name, request_id, ts_iso, retryable=False,
             )
 
@@ -215,10 +239,6 @@ class AIRiskGuard:
         reason: str = "",
         cooldown_seconds: int = 0,
     ) -> str:
-        """
-        Memperbarui state ketersediaan Gemini di risk_state tanpa menyentuh
-        trading_status / circuit_breaker_tripped. Mengembalikan alert_event jika ada transisi.
-        """
         prev_state = str(risk_state.get("gemini_api_state", GEMINI_AVAILABLE)).strip().upper()
         now_iso = datetime.fromtimestamp(now_ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         risk_state["gemini_api_state"] = new_state
@@ -253,9 +273,8 @@ class AIRiskGuard:
         if state == GEMINI_AVAILABLE:
             return False, state, ""
 
-        # Quota exhausted & authentication error tetap diblokir sampai reset eksplisit
-        if state in (GEMINI_QUOTA_EXHAUSTED, GEMINI_AUTH_ERROR):
-            return True, state, f"Gemini diblokir ({state}); reset eksplisit diperlukan."
+        if state in (GEMINI_QUOTA_EXHAUSTED, GEMINI_AUTH_ERROR, GEMINI_MODEL_UNAVAILABLE):
+            return True, state, f"Gemini diblokir ({state}); validasi/reset eksplisit diperlukan."
 
         try:
             until_ts = int(float(risk_state.get("gemini_cooldown_until_ts", "0") or 0))
@@ -267,6 +286,49 @@ class AIRiskGuard:
             return True, state, f"Gemini dalam cooldown ({state}), sisa {remaining}s."
 
         return False, state, ""
+
+    def validate_model_availability(
+        self,
+        risk_state: dict[str, str] | None = None,
+        now_ts: int | None = None,
+    ) -> tuple[bool, str, str]:
+        """
+        Memverifikasi ketersediaan model di Gemini API serta dukungan operasi 'generateContent'.
+        Jika valid dan risk_state diberikan, stale error/cooldown state di-reset ke AVAILABLE.
+        Mengembalikan (ok, category_or_ok, detail_message).
+        """
+        ts = int(time.time()) if now_ts is None else int(now_ts)
+        if not self.api_key:
+            return False, ERR_AUTHENTICATION_ERROR, "GEMINI_API_KEY kosong."
+
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model_name}?key={self.api_key}"
+        req_id = f"gem-chk-{uuid.uuid4().hex[:8]}"
+        try:
+            resp = requests.get(url, timeout=self.request_timeout_seconds)
+        except requests.Timeout as exc:
+            return False, ERR_REQUEST_TIMEOUT, _redact_secret(str(exc), self.api_key)
+        except requests.RequestException as exc:
+            return False, ERR_NETWORK_ERROR, _redact_secret(str(exc), self.api_key)
+
+        if resp.status_code != 200:
+            err = self._classify_http_error(resp.status_code, resp.text or "", dict(resp.headers or {}), req_id)
+            return False, err.category, err.message
+
+        try:
+            meta = resp.json()
+            methods = meta.get("supportedGenerationMethods", [])
+            if not isinstance(methods, list) or "generateContent" not in methods:
+                return (
+                    False,
+                    ERR_MODEL_UNAVAILABLE,
+                    f"Model {self.model_name} tidak mendukung generateContent ({methods}).",
+                )
+        except Exception as exc:
+            return False, ERR_INVALID_RESPONSE, _redact_secret(str(exc), self.api_key)
+
+        if risk_state is not None:
+            self._transition_gemini_state(risk_state, GEMINI_AVAILABLE, ts)
+        return True, "OK", f"Model {self.model_name} valid dan mendukung generateContent."
 
     def _fetch_crypto_headlines(self, symbol: str) -> tuple[list[str], bool]:
         coin = symbol.replace("USDT", "").upper()
@@ -294,7 +356,6 @@ class AIRiskGuard:
     ) -> AIGuardVerdict:
         ts = int(time.time()) if now_ts is None else int(now_ts)
 
-        # 1. Bypass konfigurasi eksplisit (SKIPPED_BY_CONFIGURATION tidak otomatis approved)
         if not self.enabled:
             if self.allow_skip_by_config:
                 return AIGuardVerdict(
@@ -312,7 +373,6 @@ class AIRiskGuard:
                 model_used="config-blocked",
             )
 
-        # 2. Missing API key bukan validasi sukses
         if not self.api_key:
             alert = self._transition_gemini_state(
                 risk_state, GEMINI_AUTH_ERROR, ts, reason="GEMINI_API_KEY kosong"
@@ -328,7 +388,6 @@ class AIRiskGuard:
                 alert_event=alert,
             )
 
-        # 3. Cek apakah Gemini sedang diblokir / dalam cooldown
         blocked, cur_state, block_reason = self._check_gemini_blocked(risk_state, ts)
         if blocked:
             return AIGuardVerdict(
@@ -341,7 +400,6 @@ class AIRiskGuard:
                 gemini_state=cur_state,
             )
 
-        # 4. Cek cache di RISK_STATE
         cache_key = f"ai_guard_{signal.symbol}_{signal.predicted_direction}"
         raw_cache = risk_state.get(cache_key, "")
         if raw_cache:
@@ -368,7 +426,6 @@ class AIRiskGuard:
             except Exception:
                 pass
 
-        # 5. Fetch berita; gagal fetch tidak boleh dianggap "tidak ada berita besar"
         headlines, news_ok = self._fetch_crypto_headlines(signal.symbol)
         if not news_ok:
             if self.require_news:
@@ -489,39 +546,36 @@ class AIRiskGuard:
                 break
 
             delay = self._compute_backoff(attempt, last_err.retry_after_seconds)
-            if (time.monotonic() - start_mono) + delay > self.max_total_duration_seconds:
+            if (time.monotonic() - start_mono) + delay >= self.max_total_duration_seconds:
                 break
             if delay > 0:
                 time.sleep(delay)
 
-        # Fail-closed & update state ketersediaan Gemini
-        if last_err is None:
-            last_err = GeminiErrorInfo(
-                ERR_UNKNOWN_API_ERROR, None, "", "Unknown Gemini failure", None,
-                self.model_name, "none",
-                datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                retryable=False,
-            )
+        # Fail-closed return untuk seluruh kegagalan API/timeout/invalid response
+        err_cat = last_err.category if last_err else ERR_UNKNOWN_API_ERROR
+        err_msg = last_err.message if last_err else "Unknown Gemini error"
 
-        if last_err.category == ERR_QUOTA_EXHAUSTED:
-            target_state, cd = GEMINI_QUOTA_EXHAUSTED, 0
-        elif last_err.category == ERR_AUTHENTICATION_ERROR:
-            target_state, cd = GEMINI_AUTH_ERROR, 0
-        elif last_err.category == ERR_RATE_LIMITED:
-            target_state, cd = GEMINI_RATE_LIMITED, self.cooldown_seconds
+        if err_cat == ERR_MODEL_UNAVAILABLE:
+            next_state, cooldown = GEMINI_MODEL_UNAVAILABLE, 0
+        elif err_cat == ERR_AUTHENTICATION_ERROR:
+            next_state, cooldown = GEMINI_AUTH_ERROR, 0
+        elif err_cat == ERR_QUOTA_EXHAUSTED:
+            next_state, cooldown = GEMINI_QUOTA_EXHAUSTED, 0
+        elif err_cat == ERR_RATE_LIMITED:
+            next_state, cooldown = GEMINI_RATE_LIMITED, self.cooldown_seconds
         else:
-            target_state, cd = GEMINI_TEMP_UNAVAILABLE, self.cooldown_seconds
+            next_state, cooldown = GEMINI_TEMP_UNAVAILABLE, self.cooldown_seconds
 
-        alert_event = self._transition_gemini_state(
-            risk_state, target_state, ts, reason=last_err.message, cooldown_seconds=cd
+        alert = self._transition_gemini_state(
+            risk_state, next_state, ts, reason=f"{err_cat}|{self.model_name}: {err_msg}", cooldown_seconds=cooldown
         )
         return AIGuardVerdict(
             approved=False,
             decision=STATE_API_ERROR,
             risk_multiplier=0.0,
-            reason=f"Gemini {last_err.category} (HTTP {last_err.http_status}): {last_err.message[:90]}",
+            reason=f"{err_cat}|{self.model_name}: {err_msg}",
             model_used=self.model_name,
-            error_category=last_err.category,
-            gemini_state=target_state,
-            alert_event=alert_event,
+            error_category=err_cat,
+            gemini_state=next_state,
+            alert_event=alert,
         )

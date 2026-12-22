@@ -111,7 +111,8 @@ class TradingConfig:
         default_factory=lambda: os.getenv("AI_GUARD_REQUIRE_NEWS", "true").strip().lower() == "true"
     )
     gemini_model: str = field(
-        default_factory=lambda: os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+        default_factory=lambda: os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+        or "gemini-3.5-flash-lite"
     )
     gemini_max_retries: int = field(
         default_factory=lambda: max(0, int(os.getenv("GEMINI_MAX_RETRIES", "2")))
