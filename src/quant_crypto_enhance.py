@@ -17,6 +17,52 @@ from crypto_bot.risk_manager import RiskManager, _quantize_step
 from crypto_bot.sheets_storage import SheetsStorage
 
 
+def _infer_closing_reason(
+    item: dict,
+    order_row: dict | None,
+    exit_price: float,
+    tolerance_pct: float = 0.0035,
+) -> tuple[str, str, str]:
+    """
+    Mengatribusikan Closing_Reason hanya berdasarkan bukti exchange/order_history.
+    Mengembalikan (closing_reason, stop_loss_str, take_profit_str).
+    """
+    order_link_id = str(item.get("orderLinkId") or "").strip().lower()
+    exec_type = str(item.get("execType") or "").strip()
+    stop_order_type = str(item.get("stopOrderType") or "").strip().lower()
+
+    sl_str = str(order_row.get("Stop_Loss", "")).strip() if order_row else ""
+    tp_str = str(order_row.get("Take_Profit", "")).strip() if order_row else ""
+
+    if order_link_id.startswith("emrg-"):
+        return "EMERGENCY_CLOSE", sl_str, tp_str
+    if "timeexit" in order_link_id:
+        return "TIME_EXIT", sl_str, tp_str
+    if stop_order_type == "stoploss":
+        return "STOP_LOSS", sl_str, tp_str
+    if stop_order_type == "takeprofit":
+        return "TAKE_PROFIT", sl_str, tp_str
+
+    if exit_price > 0:
+        try:
+            sl_val = float(sl_str) if sl_str else 0.0
+            if sl_val > 0 and abs(exit_price - sl_val) / sl_val <= tolerance_pct:
+                return "STOP_LOSS", sl_str, tp_str
+        except ValueError:
+            pass
+        try:
+            tp_val = float(tp_str) if tp_str else 0.0
+            if tp_val > 0 and abs(exit_price - tp_val) / tp_val <= tolerance_pct:
+                return "TAKE_PROFIT", sl_str, tp_str
+        except ValueError:
+            pass
+
+    if exec_type and exec_type.lower() != "trade":
+        return f"EXCHANGE_{exec_type.upper()}", sl_str, tp_str
+
+    return "EXCHANGE_TRADE_UNATTRIBUTED", sl_str, tp_str
+
+
 def sync_closed_trades(
     client: BybitV5Client,
     storage: SheetsStorage,
@@ -32,6 +78,18 @@ def sync_closed_trades(
     existing_ids = {
         r.get("Trade_ID") for r in storage.read_recent_records("TRADE_HISTORY", limit=300)
     }
+    order_records = storage.read_recent_records("ORDER_HISTORY", limit=300)
+    orders_by_link_id = {
+        str(r.get("Order_Link_ID", "")).strip(): r
+        for r in order_records
+        if str(r.get("Order_Link_ID", "")).strip()
+    }
+    orders_by_order_id = {
+        str(r.get("Order_ID", "")).strip(): r
+        for r in order_records
+        if str(r.get("Order_ID", "")).strip()
+    }
+
     consec_losses = int(risk_state.get("consecutive_losses", 0) or 0)
     new_rows: list[list] = []
 
@@ -39,6 +97,9 @@ def sync_closed_trades(
         order_id = str(item.get("orderId", ""))
         if not order_id or order_id in existing_ids:
             continue
+
+        order_link_id = str(item.get("orderLinkId", "")).strip()
+        matched_order = orders_by_link_id.get(order_link_id) or orders_by_order_id.get(order_id)
 
         symbol = item.get("symbol", "")
         side = item.get("side", "")
@@ -56,6 +117,8 @@ def sync_closed_trades(
         closed_wib = datetime.fromtimestamp(updated_ms / 1000.0, tz=WIB).strftime("%Y-%m-%d %H:%M:%S WIB")
         opened_wib = datetime.fromtimestamp(created_ms / 1000.0, tz=WIB).strftime("%Y-%m-%d %H:%M:%S WIB")
 
+        closing_reason, sl_str, tp_str = _infer_closing_reason(item, matched_order, exit_p)
+
         if net_pnl < 0:
             consec_losses += 1
         elif net_pnl > 0:
@@ -63,20 +126,20 @@ def sync_closed_trades(
 
         new_rows.append([
             order_id,
-            item.get("orderLinkId", ""),
+            order_link_id,
             symbol,
             direction,
             entry_p,
             exit_p,
             qty,
             lev,
-            "",
-            "",
+            sl_str,
+            tp_str,
             round(fee, 5),
             gross_pnl,
             round(net_pnl, 4),
             hold_min,
-            item.get("execType", "Trade"),
+            closing_reason,
             opened_wib,
             closed_wib,
         ])
@@ -88,7 +151,7 @@ def sync_closed_trades(
                 "exit_price": exit_p,
                 "net_pnl": net_pnl,
                 "fees": fee,
-                "reason": item.get("execType", "TP/SL/TimeExit"),
+                "reason": closing_reason,
             },
             usd_idr,
         )

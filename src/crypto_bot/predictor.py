@@ -1,5 +1,4 @@
 from dataclasses import dataclass
-from datetime import datetime
 import json
 import os
 import pickle
@@ -7,7 +6,7 @@ import lightgbm as lgb
 import numpy as np
 import pandas as pd
 
-from .config import UTC, TradingConfig
+from .config import TradingConfig
 from .logging_config import get_logger
 
 logger = get_logger("crypto_bot.predictor")
@@ -43,8 +42,8 @@ class SignalPrediction:
     predicted_direction: str   # "LONG", "SHORT", "NEUTRAL"
     trend_classification: str  # "UPTREND", "DOWNTREND", "SIDEWAYS"
     market_regime: str         # "TRENDING_LOW_VOL", "TRENDING_HIGH_VOL", "RANGING", "HIGH_VOL_CHOP"
-    signal_strength: str       # "STRONG", "MODERATE", "WEAK"
-    confidence_score: float
+    signal_strength: str       # "STRONG", "MODERATE", "WEAK" (turunan edge prob_up, bukan sinyal independen)
+    confidence_score: float    # Linear edge dari prob_up (0..100), bukan probabilitas independen
     recommended_entry: float
     stop_loss: float
     take_profit: float
@@ -60,13 +59,15 @@ class CryptoPredictor:
     """
     Mesin prediksi LightGBM & Crypto Ranking.
     Mengutamakan model tervalidasi dari models/registry.json serta menerapkan
-    Hard Regime & Trend Alignment filter agar tidak melawan tren utama / masuk di chop.
+    Hard Regime, Trend Alignment, Counter-Momentum SIDEWAYS guard, Impulse Candle guard,
+    dan Volatility-Shock guard.
     """
 
     def __init__(self, cfg: TradingConfig, registry_path: str = "models/registry.json"):
         self.cfg = cfg
         self.registry_path = registry_path
         self.active_model = None
+        self.active_calibrator = None
         self.model_version = "lgbm-baseline-v1.0"
         self._load_active_model()
 
@@ -84,8 +85,28 @@ class CryptoPredictor:
                 with open(artifact_path, "rb") as mf:
                     self.active_model = pickle.load(mf)
                 self.model_version = active_ver
+
+            calibrator_path = meta.get("calibrator_path", "")
+            if calibrator_path and os.path.exists(calibrator_path):
+                with open(calibrator_path, "rb") as cf:
+                    self.active_calibrator = pickle.load(cf)
         except Exception as exc:
             logger.warning("Gagal memuat model dari registry (%s), gunakan baseline fallback.", exc)
+
+    def _apply_calibration(self, raw_prob: float) -> float:
+        """Menerapkan kalibrator opsional (fitted di train/val) jika tersedia."""
+        prob = float(np.clip(raw_prob, 0.0, 1.0))
+        cal = self.active_calibrator
+        if cal is None:
+            return prob
+        try:
+            if hasattr(cal, "predict_proba"):
+                return float(np.clip(cal.predict_proba(np.array([[prob]]))[0][1], 0.0, 1.0))
+            if hasattr(cal, "predict"):
+                return float(np.clip(cal.predict(np.array([prob]))[0], 0.0, 1.0))
+        except Exception as exc:
+            logger.warning("Kalibrator gagal diterapkan (%s), fallback ke raw probability.", exc)
+        return prob
 
     def _classify_regime(self, row: pd.Series) -> tuple[str, str]:
         ema_cross = float(row["ema_cross"])
@@ -112,6 +133,43 @@ class CryptoPredictor:
 
         return trend, regime
 
+    def _detect_impulse_candle(self, row: pd.Series) -> tuple[bool, bool]:
+        """
+        Mendeteksi candle impuls kuat untuk menahan entri berlawanan arah momentum.
+        Mengembalikan (bullish_impulse, bearish_impulse).
+        """
+        ret_1 = float(row.get("ret_1", 0.0) or 0.0)
+        atr_pct = max(1e-9, float(row.get("atr_pct", 0.0) or 0.0))
+
+        body_dominance = False
+        if all(k in row.index for k in ("open", "high", "low", "close")):
+            op = float(row["open"])
+            hi = float(row["high"])
+            lo = float(row["low"])
+            cl = float(row["close"])
+            candle_range = max(1e-9, hi - lo)
+            body_dominance = (abs(cl - op) / candle_range) >= 0.70
+
+        strong_return = abs(ret_1) >= (1.5 * atr_pct)
+        moderate_body_impulse = body_dominance and abs(ret_1) >= atr_pct
+
+        bullish_impulse = ret_1 > 0 and (strong_return or moderate_body_impulse)
+        bearish_impulse = ret_1 < 0 and (strong_return or moderate_body_impulse)
+        return bullish_impulse, bearish_impulse
+
+    def _is_volatility_shock(self, clean_df: pd.DataFrame) -> bool:
+        """
+        Mendeteksi transisi lonjakan volatilitas mendadak dibanding median 20 bar sebelumnya.
+        """
+        if len(clean_df) < 21 or "atr_pct" not in clean_df.columns:
+            return False
+        hist_atr = clean_df["atr_pct"].iloc[-21:-1].astype(float)
+        baseline_median = float(hist_atr.median())
+        current_atr = float(clean_df["atr_pct"].iloc[-1])
+        if baseline_median <= 0:
+            return False
+        return current_atr > (2.0 * baseline_median)
+
     def predict_symbol(self, symbol: str, featured_df: pd.DataFrame) -> SignalPrediction | None:
         clean_df = featured_df.dropna(subset=FEATURE_COLUMNS).copy()
         if len(clean_df) < 60:
@@ -121,7 +179,8 @@ class CryptoPredictor:
         X_latest = clean_df.iloc[[-1]][FEATURE_COLUMNS]
 
         if self.active_model is not None:
-            prob_up = float(self.active_model.predict_proba(X_latest)[0][1]) * 100.0
+            raw_prob = float(self.active_model.predict_proba(X_latest)[0][1])
+            prob_up = self._apply_calibration(raw_prob) * 100.0
             version_used = self.model_version
         else:
             horizon_hours = int(getattr(self.cfg, "prediction_horizon_hours", 72))
@@ -147,27 +206,44 @@ class CryptoPredictor:
                 verbose=-1,
             )
             model.fit(train_df[FEATURE_COLUMNS], train_df["target"])
-            prob_up = float(model.predict_proba(X_latest)[0][1]) * 100.0
+            raw_prob = float(model.predict_proba(X_latest)[0][1])
+            prob_up = self._apply_calibration(raw_prob) * 100.0
             version_used = "lgbm-online-fallback-v1.0"
 
-
-        prob_down = round(100.0 - prob_up, 2)
         prob_up = round(prob_up, 2)
+        prob_down = round(100.0 - prob_up, 2)
 
         trend_class, market_regime = self._classify_regime(latest)
+        bullish_impulse, bearish_impulse = self._detect_impulse_candle(latest)
+        vol_shock = self._is_volatility_shock(clean_df)
+
         close_price = float(latest["close"])
         atr = float(latest["atr_14"])
         rsi = float(latest["rsi_14"])
         vol_ratio = float(latest["vol_ratio"])
+        ema_cross = float(latest["ema_cross"])
         htf_trend = float(latest["htf_4h_trend"])
 
-        # Hard Regime & Trend Filter
-        is_chop_blocked = self.cfg.block_high_vol_chop and market_regime == "HIGH_VOL_CHOP"
-        allow_long = htf_trend >= -0.005 and (
-            not self.cfg.require_trend_alignment or trend_class != "DOWNTREND"
+        # Hard Regime, Trend Alignment, Counter-Momentum SIDEWAYS & Impulse Filters
+        # Catatan: RSI sengaja TIDAK dipakai sebagai veto tunggal (>70 / <30).
+        is_chop_blocked = self.cfg.block_high_vol_chop and (
+            market_regime == "HIGH_VOL_CHOP" or vol_shock
         )
-        allow_short = htf_trend <= 0.005 and (
-            not self.cfg.require_trend_alignment or trend_class != "UPTREND"
+
+        sideways_long_ok = trend_class != "SIDEWAYS" or ema_cross >= 0.0
+        sideways_short_ok = trend_class != "SIDEWAYS" or ema_cross <= 0.0
+
+        allow_long = (
+            htf_trend >= -0.005
+            and (not self.cfg.require_trend_alignment or trend_class != "DOWNTREND")
+            and (not self.cfg.require_trend_alignment or sideways_long_ok)
+            and not bearish_impulse
+        )
+        allow_short = (
+            htf_trend <= 0.005
+            and (not self.cfg.require_trend_alignment or trend_class != "UPTREND")
+            and (not self.cfg.require_trend_alignment or sideways_short_ok)
+            and not bullish_impulse
         )
 
         if is_chop_blocked:
@@ -191,6 +267,7 @@ class CryptoPredictor:
         reward_dist = abs(tp - close_price)
         rr_ratio = round(reward_dist / (risk_dist + 1e-9), 2)
 
+        # Derived probability edge (BUKAN validasi/probabilitas independen)
         edge_distance = abs(prob_up - 50.0)
         confidence = round(min(100.0, (edge_distance / 50.0) * 100.0), 1)
         if edge_distance >= 18.0:
@@ -232,7 +309,6 @@ class CryptoPredictor:
             rank_score=rank_score,
             model_version=version_used,
         )
-
 
     def rank_signals(self, predictions: list[SignalPrediction]) -> list[SignalPrediction]:
         return sorted(predictions, key=lambda s: s.rank_score, reverse=True)

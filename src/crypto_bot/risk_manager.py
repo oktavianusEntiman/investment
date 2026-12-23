@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
 from .config import TradingConfig
 from .predictor import SignalPrediction
+import re
 
 # State Circuit Breaker Persisten
 CB_ACTIVE = "ACTIVE"
@@ -10,6 +11,13 @@ CB_PAUSED = "PAUSED"
 CB_RECOVERY_REVIEW = "RECOVERY_REVIEW"
 CB_ACTIVE_AFTER_APPROVAL = "ACTIVE_AFTER_APPROVAL"
 VALID_CB_STATES = (CB_ACTIVE, CB_PAUSED, CB_RECOVERY_REVIEW, CB_ACTIVE_AFTER_APPROVAL)
+
+_CB_PREFIX_RE = re.compile(r"^(?:CIRCUIT BREAKER AKTIF\s*(?:\([^)]*\))?:\s*)+", re.IGNORECASE)
+
+
+def _strip_cb_prefix(reason: str) -> str:
+    cleaned = _CB_PREFIX_RE.sub("", str(reason or "").strip()).strip()
+    return cleaned or "Manual review & recovery approval diperlukan."
 
 
 @dataclass
@@ -129,12 +137,15 @@ class RiskManager:
     ) -> dict[str, str]:
         """
         Memperbarui state machine circuit breaker secara persisten dengan versioning & timestamp.
+        Menjaga pause_reason tetap bersih (tanpa nesting prefix berulang) dan mencegah bump
+        state_version bila status & akar alasan tidak berubah.
         Tidak pernah melakukan auto-reset ke ACTIVE dari PAUSED/RECOVERY_REVIEW.
         """
         updated = dict(risk_state)
         now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         prev_status = str(updated.get("trading_status", CB_ACTIVE)).strip().upper()
         prev_tripped = str(updated.get("circuit_breaker_tripped", "false")).strip().lower() == "true"
+        prev_clean_reason = _strip_cb_prefix(updated.get("pause_reason", ""))
 
         try:
             version = int(updated.get("state_version", "0") or 0)
@@ -143,10 +154,18 @@ class RiskManager:
 
         if is_tripped:
             new_status = CB_RECOVERY_REVIEW if prev_status == CB_RECOVERY_REVIEW else CB_PAUSED
+            clean_reason = _strip_cb_prefix(reason)
             updated["trading_status"] = new_status
             updated["circuit_breaker_tripped"] = "true"
-            updated["pause_reason"] = reason
-            if not prev_tripped or prev_status != new_status or updated.get("pause_reason") != reason:
+            updated["pause_reason"] = clean_reason
+
+            changed = (
+                (not prev_tripped)
+                or (prev_status != new_status)
+                or (updated.get("pause_reason") != risk_state.get("pause_reason"))
+                or (prev_clean_reason != clean_reason)
+            )
+            if changed:
                 updated["state_version"] = str(version + 1)
                 updated["state_updated_at_utc"] = now_iso
         else:
@@ -163,6 +182,7 @@ class RiskManager:
                     updated["state_version"] = str(version + 1)
                     updated["state_updated_at_utc"] = now_iso
         return updated
+
 
     def validate_and_size_trade(
         self,
