@@ -15,6 +15,11 @@ from crypto_bot.notifier import TelegramNotifier
 from crypto_bot.predictor import CryptoPredictor, SignalPrediction
 from crypto_bot.risk_manager import RiskManager, _quantize_step
 from crypto_bot.sheets_storage import SheetsStorage
+from crypto_bot.readiness_gate import (
+    READY_FOR_DEMO,
+    evaluate_demo_readiness,
+    evaluate_model_readiness,
+)
 
 
 def _infer_closing_reason(
@@ -232,7 +237,7 @@ def main() -> None:
             _build_position_rows(open_positions, execution_id),
             id_col_index=0,
         )
-
+        
         # 5. Sinkronisasi Wallet, Risk State & Closed Trades
         wallet = client.get_usdt_wallet_balance()
         current_equity = wallet["equity"] if wallet["equity"] > 0 else 0.0
@@ -303,7 +308,41 @@ def main() -> None:
             unprotected_positions=unprotected_symbols,
             reconciliation_failed=reconciliation_failed,
         )
-        risk_state = risk_mgr.transition_circuit_breaker_state(risk_state, cb_tripped, cb_reason)
+
+        # --- Demo Readiness Gate (hanya mengontrol entry baru, tidak memblokir protective exit) ---
+        model_report = evaluate_model_readiness(
+            registry_path="models/registry.json",
+            inference_model_version=predictor.model_version,
+            max_drawdown_limit_pct=float(getattr(cfg, "max_drawdown_pct", 10.0)),
+            require_calibration=True,
+        )
+
+        risk_limits_ok = not cb_tripped
+        persistence_ok = bool(risk_state.get("trading_status"))
+        market_data_ok = len(predictions) > 0
+
+        demo_readiness = evaluate_demo_readiness(
+            cfg=cfg,
+            risk_state=risk_state,
+            model_report=model_report,
+            risk_limits_ok=risk_limits_ok,
+            persistence_ok=persistence_ok,
+            market_data_ok=market_data_ok,
+        )
+
+        print(
+            f"[ReadinessGate] status={demo_readiness.status} | "
+            f"model={model_report.status} ({model_report.active_model_version}) | "
+            f"reasons={demo_readiness.reasons}"
+        )
+
+        # Transisi aman PAUSED/RECOVERY_APPROVED -> DEMO_ONLY_ACTIVE hanya jika seluruh gate lolos
+        risk_state = risk_mgr.transition_circuit_breaker_state(
+            risk_state,
+            is_tripped=cb_tripped,
+            reason=cb_reason,
+            demo_readiness_status=demo_readiness.status,
+        )
 
         last_alert = risk_state.get("last_alert_reason", "")
         if cb_tripped and cb_reason != last_alert:
@@ -311,6 +350,7 @@ def main() -> None:
             risk_state["last_alert_reason"] = cb_reason
         elif not cb_tripped:
             risk_state["last_alert_reason"] = ""
+
 
         # 9. Eksekusi Order Demo Jika Memenuhi Syarat
         ai_guard = AIRiskGuard(
@@ -389,7 +429,14 @@ def main() -> None:
                                 approval.estimated_risk_usd * verdict.risk_multiplier, 2
                             )
 
-                        exec_res = exec_engine.execute_signal(sig, approval)
+                        exec_res = exec_engine.execute_signal(
+                            signal=sig,
+                            approval=approval,
+                            readiness_status=demo_readiness.status,
+                            readiness_reasons=demo_readiness.reasons,
+                        )
+
+
                         exec_status = f"{exec_res['status']} | AI:{verdict.decision} ({verdict.reason})"
 
                         if exec_res.get("trigger_circuit_breaker"):
