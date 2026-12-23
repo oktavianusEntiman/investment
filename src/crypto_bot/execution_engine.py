@@ -299,16 +299,18 @@ class ExecutionEngine:
         self,
         signal: SignalPrediction,
         approval: RiskApproval,
+        readiness_status: str = "BLOCKED",
+        readiness_reasons: list[str] | None = None,
     ) -> dict:
         """
-        Mengeksekusi order dengan proteksi idempotensi & verifikasi SL/TP terpisah.
+        Mengeksekusi order dengan proteksi idempotensi, readiness gate, & verifikasi SL/TP terpisah.
         """
-        # Validasi ulang endpoint allowlist sebelum setiap jalur order placement
         self.cfg.validate_environment()
-        if not self.cfg.allow_order_execution:
+        if readiness_status != "READY_FOR_DEMO":
+            joined = ",".join(readiness_reasons or ["READINESS_NOT_PASSED"])
             return {
                 "executed": False,
-                "status": "BLOCKED_BY_CONFIG (ALLOW_ORDER_EXECUTION=false)",
+                "status": f"BLOCKED_READINESS_GATE ({readiness_status}: {joined})",
                 "order_link_id": "",
             }
 

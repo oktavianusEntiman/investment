@@ -11,6 +11,17 @@ CB_PAUSED = "PAUSED"
 CB_RECOVERY_REVIEW = "RECOVERY_REVIEW"
 CB_ACTIVE_AFTER_APPROVAL = "ACTIVE_AFTER_APPROVAL"
 VALID_CB_STATES = (CB_ACTIVE, CB_PAUSED, CB_RECOVERY_REVIEW, CB_ACTIVE_AFTER_APPROVAL)
+CB_RECOVERY_APPROVED = "RECOVERY_APPROVED"
+CB_DEMO_ONLY_ACTIVE = "DEMO_ONLY_ACTIVE"
+VALID_CB_STATES = (
+    CB_ACTIVE,
+    CB_PAUSED,
+    CB_RECOVERY_REVIEW,
+    CB_RECOVERY_APPROVED,
+    CB_DEMO_ONLY_ACTIVE,
+    CB_ACTIVE_AFTER_APPROVAL,
+)
+
 
 _CB_PREFIX_RE = re.compile(r"^(?:CIRCUIT BREAKER AKTIF\s*(?:\([^)]*\))?:\s*)+", re.IGNORECASE)
 
@@ -134,13 +145,8 @@ class RiskManager:
         risk_state: dict[str, str],
         is_tripped: bool,
         reason: str,
+        demo_readiness_status: str = "NOT_READY",
     ) -> dict[str, str]:
-        """
-        Memperbarui state machine circuit breaker secara persisten dengan versioning & timestamp.
-        Menjaga pause_reason tetap bersih (tanpa nesting prefix berulang) dan mencegah bump
-        state_version bila status & akar alasan tidak berubah.
-        Tidak pernah melakukan auto-reset ke ACTIVE dari PAUSED/RECOVERY_REVIEW.
-        """
         updated = dict(risk_state)
         now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         prev_status = str(updated.get("trading_status", CB_ACTIVE)).strip().upper()
@@ -159,6 +165,12 @@ class RiskManager:
             updated["circuit_breaker_tripped"] = "true"
             updated["pause_reason"] = clean_reason
 
+            # Preserve original CB event metadata for auditability
+            if not updated.get("cb_event_timestamp_utc"):
+                updated["cb_event_timestamp_utc"] = now_iso
+            if not updated.get("cb_event_reason"):
+                updated["cb_event_reason"] = clean_reason
+
             changed = (
                 (not prev_tripped)
                 or (prev_status != new_status)
@@ -170,11 +182,24 @@ class RiskManager:
                 updated["state_updated_at_utc"] = now_iso
         else:
             if prev_status in (CB_PAUSED, CB_RECOVERY_REVIEW) or prev_tripped:
-                # Defense-in-depth: jangan pernah auto-reset
-                updated["trading_status"] = prev_status if prev_status in (CB_PAUSED, CB_RECOVERY_REVIEW) else CB_PAUSED
-                updated["circuit_breaker_tripped"] = "true"
+                if (
+                    prev_status == CB_RECOVERY_APPROVED
+                    and demo_readiness_status == "READY_FOR_DEMO"
+                    and self.cfg.trading_mode == "BYBIT_DEMO"
+                ):
+                    updated["trading_status"] = CB_DEMO_ONLY_ACTIVE
+                    updated["circuit_breaker_tripped"] = "false"
+                    updated["pause_reason"] = ""
+                    updated["state_version"] = str(version + 1)
+                    updated["state_updated_at_utc"] = now_iso
+                else:
+                    # Defense-in-depth: never auto-reset or bypass readiness gate
+                    updated["trading_status"] = (
+                        prev_status if prev_status in (CB_PAUSED, CB_RECOVERY_REVIEW, CB_RECOVERY_APPROVED) else CB_PAUSED
+                    )
+                    updated["circuit_breaker_tripped"] = "true"
             else:
-                if prev_status != CB_ACTIVE_AFTER_APPROVAL:
+                if prev_status not in (CB_ACTIVE_AFTER_APPROVAL, CB_DEMO_ONLY_ACTIVE):
                     updated["trading_status"] = CB_ACTIVE
                 updated["circuit_breaker_tripped"] = "false"
                 updated["pause_reason"] = ""
@@ -182,6 +207,7 @@ class RiskManager:
                     updated["state_version"] = str(version + 1)
                     updated["state_updated_at_utc"] = now_iso
         return updated
+
 
 
     def validate_and_size_trade(
